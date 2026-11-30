@@ -7135,6 +7135,61 @@
         }
       }
     },
+    "%lld pending requests" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%lld 项待处理"
+          }
+        }
+      }
+    },
+    "Approval required" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "待批准"
+          }
+        }
+      }
+    },
+    "Awaiting your reply" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "待回复"
+          }
+        }
+      }
+    },
+    "These questions do not block the agent. Answer here, or leave the ones you no longer need." : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "这些问题不会阻塞 Agent。可以在这里回复，或忽略不再需要的问题。"
+          }
+        }
+      }
+    },
+    "This request is outside the loaded conversation. Scroll up to load it." : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "这个请求不在已加载的会话中，请向上滚动加载。"
+          }
+        }
+      }
+    },
     "New note" : {
       "extractionState" : "manual",
       "localizations" : {

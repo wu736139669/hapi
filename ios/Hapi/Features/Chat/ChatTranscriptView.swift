@@ -35,6 +35,7 @@ enum TranscriptRow: Identifiable, Equatable {
 
 struct ChatTranscriptView: View {
     @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.hapiTheme) private var theme
     let model: ChatModel
 
     private var rows: [TranscriptRow] {
@@ -58,6 +59,8 @@ struct ChatTranscriptView: View {
             jumpToken: model.jumpToLatestToken,
             historyControlID: TranscriptRow.historyID,
             isInspectionPresented: model.isInspectingContent,
+            scrollTargetID: model.scrollTargetRowID,
+            scrollTargetToken: model.scrollTargetToken,
             onViewport: { viewport in
                 model.readingViewportChanged(
                     followsTail: viewport.followsTail, needsOlder: viewport.needsOlder,
@@ -71,7 +74,17 @@ struct ChatTranscriptView: View {
             spacingBefore: { previous, row in row.spacing(after: previous) }
         ) { row in
             // The list bridges the current environment into its hosting roots.
-            AnyView(rowView(row))
+            AnyView(
+                rowView(row)
+                    .overlay {
+                        if model.highlightedRowID == row.id {
+                            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                .stroke(theme.warning, lineWidth: 2)
+                                .padding(2)
+                                .allowsHitTesting(false)
+                        }
+                    }
+            )
         }
         .overlay(alignment: .bottomTrailing) {
             if model.showsJumpToLatest {

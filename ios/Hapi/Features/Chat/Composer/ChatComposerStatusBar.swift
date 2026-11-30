@@ -24,6 +24,17 @@ struct ChatComposerStatusBar: View {
         model.interactor.config
     }
 
+    private var pendingLabel: String? {
+        let requests = model.pendingRequests
+        guard !requests.isEmpty else { return nil }
+        if requests.count > 1 {
+            return String(format: String(localized: "%lld pending requests"), Int64(requests.count))
+        }
+        return requests[0].kind == .input
+            ? String(localized: "Needs reply")
+            : String(localized: "Approval required")
+    }
+
     private var modelLabel: String? {
         // The transcript is more truthful than session.model for local Claude
         // sessions whose provider maps an alias to a different backend model.
@@ -47,14 +58,18 @@ struct ChatComposerStatusBar: View {
 
     var body: some View {
         HStack(spacing: 8) {
-            HStack(spacing: 5) {
-                Circle()
-                    .fill(status.color)
-                    .frame(width: 6, height: 6)
-                Text(status.label)
-                    .foregroundStyle(status.color)
+            if let pendingLabel {
+                pendingRequestControl(label: pendingLabel)
+            } else {
+                HStack(spacing: 5) {
+                    Circle()
+                        .fill(status.color)
+                        .frame(width: 6, height: 6)
+                    Text(status.label)
+                        .foregroundStyle(status.color)
+                }
+                .lineLimit(1)
             }
-            .lineLimit(1)
 
             Spacer(minLength: 8)
 
@@ -104,6 +119,51 @@ struct ChatComposerStatusBar: View {
         .padding(.vertical, 2)
         .hapiReadingColumn()
         .accessibilityElement(children: .combine)
+    }
+
+    /// Pending requests outrank the ordinary connection state, matching the
+    /// web status bar: one request is a direct jump, several open a menu.
+    @ViewBuilder
+    private func pendingRequestControl(label: String) -> some View {
+        let requests = model.pendingRequests
+        if requests.count == 1, let request = requests.first {
+            Button {
+                model.focusPendingRequest(request.id)
+            } label: {
+                pendingPill(label)
+            }
+            .buttonStyle(.plain)
+            .accessibilityIdentifier("pending-request-status")
+        } else {
+            Menu {
+                ForEach(requests) { request in
+                    Button {
+                        model.focusPendingRequest(request.id)
+                    } label: {
+                        Text(verbatim: "\(request.kind == .input ? String(localized: "Needs reply") : String(localized: "Approval required")) · \(request.detailText)")
+                    }
+                }
+            } label: {
+                pendingPill(label)
+            }
+            .menuStyle(.borderlessButton)
+            .accessibilityIdentifier("pending-request-status")
+        }
+    }
+
+    private func pendingPill(_ label: String) -> some View {
+        HStack(spacing: 5) {
+            Circle()
+                .fill(theme.warning)
+                .frame(width: 6, height: 6)
+            Text(verbatim: label)
+                .foregroundStyle(theme.warning)
+                .lineLimit(1)
+            Image(systemName: "chevron.up")
+                .font(.system(size: 8, weight: .semibold))
+                .foregroundStyle(theme.warning)
+        }
+        .contentShape(Rectangle())
     }
 
     /// Background-task count chip; tap opens the running task list instead of

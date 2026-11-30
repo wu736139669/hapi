@@ -175,6 +175,129 @@ final class ChatModel {
         showNotice(String(localized: "Reference copied"))
     }
 
+    // MARK: Pending requests
+
+    /// Live `agentState.requests`, newest assumptions first: detail is
+    /// authoritative; the list summary is only a cold-start fallback (it
+    /// omits arguments, so the async panel waits for detail).
+    var pendingRequests: [ChatPendingRequest] {
+        let detail = hub.sessionStore.detail(for: sessionId)
+        let source = detail?.agentState?.requests
+        let requests: [ChatPendingRequest]
+        if let source {
+            requests = source.map { id, request in
+                ChatPendingRequest(
+                    id: id,
+                    tool: request.tool,
+                    toolCallId: request.toolCallId,
+                    arguments: request.arguments,
+                    createdAt: request.createdAt ?? 0,
+                    kind: pendingRequestKind(tool: request.tool)
+                )
+            }
+        } else {
+            let summary = hub.sessionStore.sessions.first { $0.id == sessionId }
+            requests = (summary?.pendingRequests ?? []).map { request in
+                ChatPendingRequest(
+                    id: request.id,
+                    tool: request.tool,
+                    toolCallId: nil,
+                    arguments: nil,
+                    createdAt: request.since,
+                    kind: request.kind
+                )
+            }
+        }
+        return requests.sorted {
+            $0.createdAt == $1.createdAt ? $0.id < $1.id : $0.createdAt < $1.createdAt
+        }
+    }
+
+    /// Non-blocking request_user_input questions for the bottom panel.
+    var asyncPendingQuestions: [ChatPendingRequest] {
+        pendingRequests.filter(\.isAsyncQuestion)
+    }
+
+    var canAnswerPendingRequests: Bool {
+        guard let detail = hub.sessionStore.detail(for: sessionId) else { return false }
+        let controlledByUser = detail.agentState?.controlledByUser == true
+            && detail.metadata?.capabilities?.concurrentClients != true
+        return detail.active && !controlledByUser
+    }
+
+    /// Set when a pending request should reveal its async question panel.
+    private(set) var pendingQuestionTargetID: String?
+    private(set) var pendingQuestionTargetToken = 0
+    /// Set when a pending request should scroll the transcript to a tool row.
+    private(set) var scrollTargetRowID: String?
+    private(set) var scrollTargetToken = 0
+    /// Transient row highlight after a pending-request jump.
+    private(set) var highlightedRowID: String?
+    @ObservationIgnored private var highlightTask: Task<Void, Never>?
+
+    /// Route a pending-request selection to the bottom panel (async input) or
+    /// to its correlated transcript row (blocking permission / inline question).
+    func focusPendingRequest(_ id: String) {
+        guard let request = pendingRequests.first(where: { $0.id == id }) else { return }
+        if request.isAsyncQuestion {
+            pendingQuestionTargetID = id
+            pendingQuestionTargetToken += 1
+            return
+        }
+        guard let rowID = rowID(for: request) else {
+            showNotice(String(localized: "This request is outside the loaded conversation. Scroll up to load it."))
+            return
+        }
+        scrollTargetRowID = rowID
+        scrollTargetToken += 1
+        flashRow(rowID)
+    }
+
+    func clearPendingQuestionTarget() {
+        pendingQuestionTargetID = nil
+    }
+
+    private func rowID(for request: ChatPendingRequest) -> String? {
+        let ids = Set([request.toolCallId, request.id].compactMap { $0 })
+        for visible in blocks {
+            switch visible {
+            case .block(.toolCall(let block)):
+                if ids.contains(block.tool.id) || ids.contains(block.id)
+                    || block.localId.map(ids.contains) == true {
+                    return block.id
+                }
+            case .toolGroup(let group):
+                if group.tools.contains(where: { tool in
+                    ids.contains(tool.tool.id) || ids.contains(tool.id)
+                        || tool.localId.map(ids.contains) == true
+                }) {
+                    return group.id
+                }
+            default:
+                continue
+            }
+        }
+        return nil
+    }
+
+    private func flashRow(_ id: String) {
+        highlightedRowID = id
+        highlightTask?.cancel()
+        highlightTask = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(1.8))
+            guard !Task.isCancelled else { return }
+            self?.highlightedRowID = nil
+        }
+    }
+
+    private func pendingRequestKind(tool: String) -> PendingRequestKind {
+        let inputTools: Set<String> = [
+            "AskUserQuestion", "ask_user_question", "CursorAskQuestion",
+            "ExitPlanMode", "exit_plan_mode", "request_user_input"
+        ]
+        return inputTools.contains(tool) ? .input : .permission
+    }
+
     /// Loaded user messages with a native fork/rewind point, newest first.
     var historyPointMessages: [UserTextBlock] {
         blocks.reversed().compactMap { visible in

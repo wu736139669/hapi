@@ -126,6 +126,14 @@ struct ChatView: View {
         }
         .safeAreaInset(edge: .bottom, spacing: 0) {
             VStack(spacing: 0) {
+                PendingQuestionsPanel(
+                    interactor: model.interactor,
+                    requests: model.asyncPendingQuestions,
+                    enabled: model.canAnswerPendingRequests,
+                    targetRequestID: model.pendingQuestionTargetID,
+                    targetToken: model.pendingQuestionTargetToken,
+                    onTargetConsumed: { model.clearPendingQuestionTarget() }
+                )
                 QueuedMessagesBarView(interactor: model.interactor)
                 ChatComposerStatusBar(model: model)
                 ChatComposerView(

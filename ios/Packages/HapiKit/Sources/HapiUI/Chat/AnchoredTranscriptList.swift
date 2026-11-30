@@ -20,6 +20,10 @@ public struct AnchoredTranscriptList<Item: Identifiable & Equatable>: UIViewCont
     public var jumpToken: Int
     public var historyControlID: String
     public var isInspectionPresented: Bool
+    /// Row to reveal after a pending-request/notification jump. The token
+    /// makes repeated jumps to the same row distinct.
+    public var scrollTargetID: String?
+    public var scrollTargetToken: Int
     public var onViewport: (TranscriptViewport) -> Void
     public var onLayout: (Int, Bool) -> Void
     public var onTailDisplayed: () -> Void
@@ -29,6 +33,8 @@ public struct AnchoredTranscriptList<Item: Identifiable & Equatable>: UIViewCont
 
     public init(items: [Item], historyVersion: Int, jumpToken: Int, historyControlID: String,
                 isInspectionPresented: Bool = false,
+                scrollTargetID: String? = nil,
+                scrollTargetToken: Int = 0,
                 onViewport: @escaping (TranscriptViewport) -> Void,
                 onLayout: @escaping (Int, Bool) -> Void,
                 onTailDisplayed: @escaping () -> Void = {},
@@ -39,6 +45,8 @@ public struct AnchoredTranscriptList<Item: Identifiable & Equatable>: UIViewCont
         self.jumpToken = jumpToken
         self.historyControlID = historyControlID
         self.isInspectionPresented = isInspectionPresented
+        self.scrollTargetID = scrollTargetID
+        self.scrollTargetToken = scrollTargetToken
         self.onViewport = onViewport
         self.onLayout = onLayout
         self.onTailDisplayed = onTailDisplayed
@@ -338,6 +346,7 @@ public final class TranscriptCollectionController<Item: Identifiable & Equatable
     private var configuredSpacing: [CGFloat] = []
     private var renderedHistoryVersion = -1
     private var lastJumpToken = 0
+    private var lastScrollTargetToken = 0
     private var reportScheduled = false
     private var lastViewport: TranscriptViewport?
     private var bottomProximity = TranscriptBottomProximity()
@@ -486,6 +495,7 @@ public final class TranscriptCollectionController<Item: Identifiable & Equatable
         guard structureChanged || widthChanged || metricsChanged || spacingChanged || !changed.isEmpty else {
             if jump { layout.correctOffset(to: layout.bottomOffset(collection)) }
             layout.anchorForUpdate = nil
+            scrollToTargetIfNeeded(next, animated: true)
             acknowledgeLayout(version: next.historyVersion, madeProgress: false)
             reportViewport()
             return
@@ -504,12 +514,29 @@ public final class TranscriptCollectionController<Item: Identifiable & Equatable
             self.layout.correctOffset(to: target.y)
             self.layout.anchorForUpdate = nil
             self.applying = false
+            self.scrollToTargetIfNeeded(next, animated: true)
             let addedRows = self.items.contains { $0.id != next.historyControlID && !oldIDs.contains($0.id) }
             let grew = self.layout.collectionViewContentSize.height > oldHeight + 1
             self.acknowledgeLayout(version: next.historyVersion, madeProgress: addedRows || grew)
             self.reportViewport()
             self.drain()
         }
+    }
+
+    /// The pending-request jump target may arrive with the same batch that
+    /// adds its row, so this runs after the diffable snapshot commits.
+    private func scrollToTargetIfNeeded(_ next: AnchoredTranscriptList<Item>, animated: Bool) {
+        guard next.scrollTargetToken != lastScrollTargetToken,
+              let targetID = next.scrollTargetID,
+              let index = items.firstIndex(where: { $0.id == targetID }) else { return }
+        lastScrollTargetToken = next.scrollTargetToken
+        layout.followsTail = false
+        layout.anchorForUpdate = nil
+        collection.scrollToItem(
+            at: IndexPath(item: index, section: 0),
+            at: .centeredVertically,
+            animated: animated
+        )
     }
 
     private func acknowledgeLayout(version: Int, madeProgress: Bool) {
