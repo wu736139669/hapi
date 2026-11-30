@@ -607,6 +607,13 @@ struct SessionListView: View {
                 Label("Remove from Group", systemImage: "rectangle.stack.badge.minus")
             }
         }
+        if let pullRequest = row.pullRequest, let url = URL(string: pullRequest.url) {
+            Button {
+                UIApplication.shared.open(url)
+            } label: {
+                Label("Open pull request", systemImage: "arrow.up.right.square")
+            }
+        }
         Button {
             UIPasteboard.general.string = SessionCitation.referenceText(
                 title: row.title,
@@ -869,6 +876,9 @@ struct SessionRowView: View {
                     .accessibilityHidden(detailText == nil)
             }
             Spacer(minLength: 12)
+            if let pullRequest = row.pullRequest {
+                pullRequestBadge(pullRequest)
+            }
             if showsSpinner {
                 ProgressView()
                     .progressViewStyle(.circular)
@@ -899,6 +909,31 @@ struct SessionRowView: View {
         }
         .font(.system(size: metrics.detailSize))
         .foregroundStyle(isArchived ? theme.textHint : theme.textSecondary)
+    }
+
+    /// Primary linked GitHub PR beside the attention slot. Read-only in the
+    /// row (the list row owns the tap); the context menu opens the URL.
+    private func pullRequestBadge(_ badge: PullRequestBadge) -> some View {
+        Text(verbatim: "#\(badge.number)")
+            .font(.system(size: metrics.detailSize * 0.9, weight: .medium))
+            .foregroundStyle(pullRequestColor(badge.state))
+            .padding(.horizontal, 5)
+            .padding(.vertical, 1)
+            .background(theme.surface, in: Capsule())
+            .fixedSize()
+            .layoutPriority(1)
+            .accessibilityLabel(Text("Pull request #\(badge.number)"))
+    }
+
+    private func pullRequestColor(_ state: PullRequestBadgeState) -> Color {
+        switch state {
+        case .merged: return .purple
+        case .closed, .draft: return theme.textSecondary
+        case .failing: return theme.warning
+        case .pending: return theme.accent
+        case .ready: return theme.success
+        case .linked: return theme.textSecondary
+        }
     }
 
     /// Thinking rows get the green spinner; background-only work gets the

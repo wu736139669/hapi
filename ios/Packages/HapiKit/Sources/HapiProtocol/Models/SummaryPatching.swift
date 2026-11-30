@@ -160,7 +160,8 @@ public enum SummaryPatching {
             worktree: metadata.worktree,
             agentSessionId: summaryAgentSessionId(metadata),
             lifecycleState: metadata.lifecycleState,
-            hapiMcpUrl: metadata.hapiMcpUrl
+            hapiMcpUrl: metadata.hapiMcpUrl,
+            externalRefs: metadata.externalRefs
         )
     }
 

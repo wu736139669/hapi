@@ -40,6 +40,20 @@ extension APIClient {
         try await request(.get, "/api/machines/\(encodePathComponent(machineId))/agent-availability")
     }
 
+    /// `GET /api/machines/:id/agent-quotas` — plan/rate-limit windows from the
+    /// runner's agent CLI. A runner without the capability answers 409
+    /// `runner_upgrade_required`; callers treat that as "nothing to show".
+    public func machineAgentQuotas(
+        machineId: String,
+        refresh: Bool = false
+    ) async throws -> AgentQuotasResponse {
+        try await request(
+            .get,
+            "/api/machines/\(encodePathComponent(machineId))/agent-quotas",
+            query: refresh ? [URLQueryItem(name: "refresh", value: "true")] : []
+        )
+    }
+
     /// `POST /api/machines/:id/list-directory` (RPC envelope — check
     /// `success`).
     public func listMachineDirectory(

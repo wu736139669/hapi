@@ -3548,6 +3548,28 @@
         }
       }
     },
+    "Conversation outline" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "对话大纲"
+          }
+        }
+      }
+    },
+    "Conversation Outline" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "对话大纲"
+          }
+        }
+      }
+    },
     "Copy" : {
       "extractionState" : "manual",
       "localizations" : {
@@ -4938,6 +4960,17 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "思考强度"
+          }
+        }
+      }
+    },
+    "Empty message" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "空消息"
           }
         }
       }
@@ -7445,6 +7478,17 @@
         }
       }
     },
+    "No Outline Yet" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "暂无大纲"
+          }
+        }
+      }
+    },
     "No History Points" : {
       "extractionState" : "manual",
       "localizations" : {
@@ -7985,6 +8029,17 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "打开此链接？"
+          }
+        }
+      }
+    },
+    "Open pull request" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "打开拉取请求"
           }
         }
       }
@@ -8907,6 +8962,17 @@
         }
       }
     },
+    "Pull request #%lld" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "拉取请求 #%lld"
+          }
+        }
+      }
+    },
     "Pull to retry once you are back online." : {
       "extractionState" : "manual",
       "localizations" : {
@@ -9481,6 +9547,28 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "请求数"
+          }
+        }
+      }
+    },
+    "Resets in %@" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "距离重置 %@"
+          }
+        }
+      }
+    },
+    "Resets soon" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "即将重置"
           }
         }
       }
@@ -10127,6 +10215,17 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "搜索文件…"
+          }
+        }
+      }
+    },
+    "Search prompts" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "搜索提问"
           }
         }
       }
@@ -12337,6 +12436,17 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "版本不匹配"
+          }
+        }
+      }
+    },
+    "User prompts appear here once the conversation has messages." : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "会话有消息后，你的提问会显示在这里。"
           }
         }
       }

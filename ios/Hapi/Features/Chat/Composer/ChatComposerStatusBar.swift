@@ -76,6 +76,7 @@ struct ChatComposerStatusBar: View {
             if let usage = model.latestUsage {
                 ContextUsagePill(usage: usage, window: usage.contextWindow)
             }
+            AgentQuotaPill(model: model)
             if model.header.isCompacting {
                 statusChip("Compacting", icon: "archivebox.fill", tint: theme.warning)
             }

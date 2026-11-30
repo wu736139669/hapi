@@ -34,6 +34,7 @@ struct ChatView: View {
     @State private var deleteOpen = false
     @State private var forkConfirmOpen = false
     @State private var historyOpen = false
+    @State private var outlineOpen = false
     /// Full session metadata behind the truncated nav subtitle.
     @State private var sessionInfoOpen = false
 
@@ -127,6 +128,12 @@ struct ChatView: View {
             guard let pendingFocus else { return }
             model.requestPendingFocus(pendingFocus)
             onPendingFocusConsumed?()
+        }
+        .sheet(isPresented: $outlineOpen) {
+            ConversationOutlineSheet(items: model.conversationOutline) { id in
+                model.focusOutlineItem(id)
+            }
+            .macSheetSizing()
         }
     }
 
@@ -239,6 +246,11 @@ struct ChatView: View {
                         } label: {
                             Label("Rewind or Fork…", systemImage: "clock.arrow.circlepath")
                         }
+                    }
+                    Button {
+                        outlineOpen = true
+                    } label: {
+                        Label("Conversation outline", systemImage: "list.bullet.rectangle")
                     }
                     Button {
                         model.exportConversation()

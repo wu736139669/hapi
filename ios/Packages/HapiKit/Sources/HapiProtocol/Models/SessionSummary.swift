@@ -61,6 +61,8 @@ public struct SessionSummaryMetadata: Codable, Equatable, Sendable {
     public var agentSessionId: String?
     public var lifecycleState: String?
     public var hapiMcpUrl: String?
+    /// Structured contribution links (GitHub PRs, …); absent on older hubs.
+    public var externalRefs: [ExternalRef]?
 
     public init(
         name: String? = nil,
@@ -73,7 +75,8 @@ public struct SessionSummaryMetadata: Codable, Equatable, Sendable {
         worktree: WorktreeMetadata? = nil,
         agentSessionId: String? = nil,
         lifecycleState: String? = nil,
-        hapiMcpUrl: String? = nil
+        hapiMcpUrl: String? = nil,
+        externalRefs: [ExternalRef]? = nil
     ) {
         self.name = name
         self.group = group
@@ -86,6 +89,7 @@ public struct SessionSummaryMetadata: Codable, Equatable, Sendable {
         self.agentSessionId = agentSessionId
         self.lifecycleState = lifecycleState
         self.hapiMcpUrl = hapiMcpUrl
+        self.externalRefs = externalRefs
     }
 }
 

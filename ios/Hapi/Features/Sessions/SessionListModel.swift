@@ -25,6 +25,9 @@ struct SessionRowUI: Identifiable, Equatable {
     var id: String { summary.id }
     var status: SessionRowStatus? { SessionRowStatus(summary: summary) }
     var presence: SessionPresence { SessionPresence(summary: summary) }
+    var pullRequest: PullRequestBadge? {
+        PullRequestBadge(summary.metadata?.primaryGithubPullRequest)
+    }
     /// Only a running job is shown; finished ones leave no trace on the row.
     var runningJob: AttachedJob? { summary.runningAttachedJob }
 }
@@ -162,6 +165,61 @@ enum SessionRowStatus: Equatable {
         case .needsApproval: return "hand.raised"
         case .needsAttention: return "exclamationmark.bubble"
         }
+    }
+}
+
+/// Compact GitHub PR state for the session row (web `SessionPrChip` default
+/// forge rules, without the estate-override display profile).
+enum PullRequestBadgeState: Equatable {
+    case merged
+    case closed
+    case draft
+    case failing
+    case pending
+    case ready
+    case linked
+}
+
+struct PullRequestBadge: Equatable {
+    let number: Int
+    let url: String
+    let repo: String?
+    let state: PullRequestBadgeState
+
+    init?(_ ref: ExternalRef?) {
+        guard let ref, let number = ref.number, let url = ref.url else { return nil }
+        self.number = number
+        self.url = url
+        self.repo = ref.repo
+        self.state = Self.state(for: ref)
+    }
+
+    /// Terminal open state first, then blocking forge states, then pending,
+    /// then green merge/check composites — the same precedence as the web
+    /// chip so a merged PR is not shown as "ready to merge".
+    private static func state(for ref: ExternalRef) -> PullRequestBadgeState {
+        switch ref.openState {
+        case "merged": return .merged
+        case "closed": return .closed
+        case "draft": return .draft
+        default: break
+        }
+        if ref.checks == "fail" || ref.merge == "conflicting" || ref.merge == "blocked" {
+            return .failing
+        }
+        if ref.checks == "pending" || ref.merge == "unstable" || ref.merge == "behind" {
+            return .pending
+        }
+        if ref.merge == "clean" || ref.checks == "pass" {
+            return .ready
+        }
+        return .linked
+    }
+
+    /// `owner/repo#N`, or `#N` when the repo is missing.
+    var reference: String {
+        guard let repo, !repo.isEmpty else { return "#\(number)" }
+        return "\(repo)#\(number)"
     }
 }
 

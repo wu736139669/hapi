@@ -20,6 +20,10 @@ struct ChatHeaderUI: Equatable {
     /// Full session directory (shown in the session-info sheet).
     var projectPath: String? = nil
     var machine: String? = nil
+    /// Raw machine id, for machine-scoped RPCs (plan quotas).
+    var machineId: String? = nil
+    /// Runner advertises the `agent-quotas` machine capability.
+    var supportsAgentQuotas: Bool = false
     var worktree: String? = nil
     var model: String? = nil
     var effort: String? = nil
@@ -339,6 +343,21 @@ final class ChatModel {
         return inputTools.contains(tool) ? .input : .permission
     }
 
+    // MARK: Conversation outline
+
+    /// User prompts currently loaded in the transcript, oldest first.
+    var conversationOutline: [ChatOutlineItem] {
+        ConversationOutlineBuilder.items(from: blocks)
+    }
+
+    /// Jump the transcript to one outline entry and flash its row.
+    func focusOutlineItem(_ id: String) {
+        guard blocks.contains(where: { $0.stableId == id }) else { return }
+        scrollTargetRowID = id
+        scrollTargetToken += 1
+        flashRow(id)
+    }
+
     /// Loaded user messages with a native fork/rewind point, newest first.
     var historyPointMessages: [UserTextBlock] {
         blocks.reversed().compactMap { visible in
@@ -573,6 +592,13 @@ final class ChatModel {
 
     func manageGoal(action: String, objective: String? = nil) {
         interactor.manageGoal(action: action, objective: objective)
+    }
+
+    /// Plan/rate-limit windows for the composer strip. Nil when the runner
+    /// lacks the capability or the hub/RPC has nothing to report.
+    func loadAgentQuotas(refresh: Bool = false) async -> AgentQuotasResponse? {
+        guard header.supportsAgentQuotas, let machineId = header.machineId else { return nil }
+        return try? await hub.api.machineAgentQuotas(machineId: machineId, refresh: refresh)
     }
 
     func resetDisplayedReadReceipt() { displayedReadRevision = nil }
@@ -914,8 +940,11 @@ final class ChatModel {
 
         let flavor = detail?.metadata?.flavor ?? summary?.metadata?.flavor
         let machineId = detail?.metadata?.machineId ?? summary?.metadata?.machineId
+        let machineInfo = machineId.flatMap { id in
+            machines.first(where: { $0.id == id })
+        }
         let machineLabel: String? = machineId.map { id in
-            guard let metadata = machines.first(where: { $0.id == id })?.metadata else {
+            guard let metadata = machineInfo?.metadata else {
                 return String(id.prefix(8))
             }
             if let displayName = metadata.displayName,
@@ -924,6 +953,7 @@ final class ChatModel {
             }
             return metadata.host
         }
+        let supportsAgentQuotas = machineInfo?.metadata?.capabilities?.contains("agent-quotas") == true
         let worktree = (detail?.metadata?.worktree ?? summary?.metadata?.worktree).map { tree in
             tree.name.trimmingCharacters(in: .whitespaces).isEmpty ? tree.branch : tree.name
         }
@@ -947,6 +977,8 @@ final class ChatModel {
             project: project,
             projectPath: projectPath,
             machine: machineLabel,
+            machineId: machineId,
+            supportsAgentQuotas: supportsAgentQuotas,
             worktree: worktree,
             model: model,
             effort: effort,

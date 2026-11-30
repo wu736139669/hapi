@@ -198,6 +198,31 @@ struct EndpointRequestTests {
         #expect(bodyString(pathRequest) == "{\"paths\":[\"/workspace\",\"/outside\"]}")
     }
 
+    @Test func machineAgentQuotasDecodesBucketsAndSendsRefresh() async throws {
+        let harness = try makeHarness(jwt: freshJWT())
+        await harness.performer.enqueue(
+            json: "{\"accounts\":[{\"agent\":\"claude\",\"available\":true,\"status\":\"ok\","
+                + "\"accountLabel\":\"me@example.com\",\"planLabel\":\"Max\","
+                + "\"buckets\":[{\"id\":\"5h\",\"label\":\"5-hour\",\"window\":\"5h\","
+                + "\"usedPercent\":42.5,\"remainingPercent\":57.5,\"resetsAt\":123}],"
+                + "\"updatedAt\":1}],\"fetchedAt\":2}"
+        )
+        let quotas = try await harness.client.machineAgentQuotas(machineId: "m 1", refresh: true)
+        let request = await harness.performer.requests.first
+        #expect(
+            request?.url?.absoluteString
+                == "\(testHubURLString)/api/machines/m%201/agent-quotas?refresh=true"
+        )
+        #expect(request?.httpMethod == "GET")
+        #expect(quotas.fetchedAt == 2)
+        let account = try #require(quotas.accounts.first)
+        #expect(account.agent == "claude")
+        #expect(account.status == "ok")
+        #expect(account.buckets.first?.usedPercent == 42.5)
+        #expect(account.buckets.first?.resetsAt == 123)
+        #expect(account.buckets.first?.group == nil)
+    }
+
     @Test func machineCodexModelsRequestAndRpcTargetMissing() async throws {
         let harness = try makeHarness(jwt: freshJWT())
         await harness.performer.enqueue(
