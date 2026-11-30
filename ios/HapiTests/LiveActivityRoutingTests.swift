@@ -27,6 +27,7 @@ final class LiveActivityRoutingTests: XCTestCase {
         ))
 
         XCTAssertEqual(model.pendingOpenSessionId, "sess-1")
+        XCTAssertNil(model.pendingOpenRequestId)
         XCTAssertEqual(model.state, .unpaired)
     }
 

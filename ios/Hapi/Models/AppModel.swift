@@ -49,6 +49,10 @@ final class AppModel {
     /// navigation path against the active hub (switched to the owner first,
     /// see ``openNotificationTarget(sessionId:hubUrl:)``).
     var pendingOpenSessionId: String?
+    /// Specific pending request carried by the same notification tap
+    /// (`requestId`); nil for a plain ready/tap-to-open push, where the chat
+    /// opens at the first live request when the session has one.
+    var pendingOpenRequestId: String?
     /// Incremented by `hapicompanion://sessions`; HomeView pops to the list.
     private(set) var sessionListRequest = 0
 
@@ -97,8 +101,12 @@ final class AppModel {
             activeHubKnowsSession: { [weak self] sessionId in
                 self?.session?.sessionStore.sessions.contains { $0.id == sessionId } ?? false
             },
-            openSession: { [weak self] sessionId, hubUrl in
-                self?.openNotificationTarget(sessionId: sessionId, hubUrl: hubUrl)
+            openSession: { [weak self] sessionId, hubUrl, requestId in
+                self?.openNotificationTarget(
+                    sessionId: sessionId,
+                    hubUrl: hubUrl,
+                    requestId: requestId
+                )
             }
         ))
     }
@@ -197,10 +205,15 @@ final class AppModel {
 
     /// Notification tap: a located owning hub becomes active first, so the
     /// new home screen consumes the target (`HomeView` is keyed by hub).
-    func openNotificationTarget(sessionId: String, hubUrl: String?) {
+    func openNotificationTarget(
+        sessionId: String,
+        hubUrl: String?,
+        requestId: String? = nil
+    ) {
         if let hubUrl, registry.hubs.contains(hubUrl), hasCredentials(for: hubUrl) {
             switchHub(to: hubUrl)
         }
+        pendingOpenRequestId = requestId
         pendingOpenSessionId = sessionId
     }
 
@@ -249,6 +262,7 @@ final class AppModel {
     /// hub instead of opening whichever session happened to be first.
     func openSessionList() {
         pendingOpenSessionId = nil
+        pendingOpenRequestId = nil
         sessionListRequest += 1
     }
 

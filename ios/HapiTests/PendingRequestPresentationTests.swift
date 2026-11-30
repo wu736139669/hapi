@@ -6,10 +6,11 @@ final class PendingRequestPresentationTests: XCTestCase {
     private func request(
         _ tool: String,
         _ arguments: JSONValue?,
-        kind: PendingRequestKind = .input
+        kind: PendingRequestKind = .input,
+        id: String = "req-1"
     ) -> ChatPendingRequest {
         ChatPendingRequest(
-            id: "req-1",
+            id: id,
             tool: tool,
             toolCallId: "call-1",
             arguments: arguments,
@@ -45,6 +46,16 @@ final class PendingRequestPresentationTests: XCTestCase {
             "/tmp/a.txt"
         )
         XCTAssertEqual(request("Bash", nil, kind: .permission).detailText, "Bash")
+    }
+
+    func testFirstFocusTargetPrefersAnAsyncQuestion() {
+        let permission = request("Bash", nil, kind: .permission, id: "approval")
+        let async = request("request_user_input", .object([
+            "isBlocking": .bool(false)
+        ]), id: "question")
+        XCTAssertEqual([permission, async].firstFocusTarget, async)
+        XCTAssertEqual([permission].firstFocusTarget, permission)
+        XCTAssertNil([ChatPendingRequest]().firstFocusTarget)
     }
 
     func testSyntheticToolUsesTheRequestKeyAsTheReplyTarget() {

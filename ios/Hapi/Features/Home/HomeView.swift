@@ -15,6 +15,14 @@ private struct NewSessionSeed: Identifiable {
     let directory: String
 }
 
+/// One-shot pending-request jump handed to a chat. `token` makes a repeat
+/// request for the session already open in the split detail fire again.
+private struct ChatOpenFocus: Equatable {
+    let sessionId: String
+    let target: ChatPendingFocus
+    let token: UUID
+}
+
 struct HomeView: View {
     let session: HubSession
 
@@ -26,6 +34,9 @@ struct HomeView: View {
     @State private var showSettings = false
     @State private var path: [String] = []
     @State private var tabletNavigation = SessionNavigationState()
+    /// Pending request to reveal when the chat appears (notification tap or
+    /// row attention icon). Cleared by the chat after it hands it to its model.
+    @State private var chatOpenFocus: ChatOpenFocus?
     /// Transient connection states show only after `connectionRevealDelay`:
     /// a foreground reconnect usually finishes first (Telegram-style).
     @State private var connectionStatusRevealed = false
@@ -86,8 +97,10 @@ struct HomeView: View {
         // the app before this view existed.
         .onChange(of: model.pendingOpenSessionId, initial: true) { _, sessionId in
             guard let sessionId else { return }
+            let requestId = model.pendingOpenRequestId
             model.pendingOpenSessionId = nil
-            openSession(sessionId)
+            model.pendingOpenRequestId = nil
+            openSession(sessionId, focus: requestId.map(ChatPendingFocus.request))
         }
         .onChange(of: session.sessionRemoval) { _, removal in
             guard let removal else { return }
@@ -163,7 +176,7 @@ struct HomeView: View {
                 // not an authoritative removal and must not close the chat.
                 set: { if let id = $0 { openSession(id) } }
             ) : nil,
-                onOpenSession: openSession,
+                onOpenSession: { openSession($0) },
                 onNewSessionInDirectory: { machineId, directory in
                     presentNewSession(NewSessionSeed(machineId: machineId, directory: directory))
                 }
@@ -287,9 +300,16 @@ struct HomeView: View {
         listModel.searchQuery = ""
     }
 
-    private func openSession(_ sessionId: String) {
+    /// Opening a row that still has a pending request lands on it. The
+    /// attention icon is part of the row, so a tap there follows the same
+    /// path; an explicit `focus` (notification request id) wins.
+    private func openSession(_ sessionId: String, focus: ChatPendingFocus? = nil) {
         if searchOpen {
             closeSearch()
+        }
+        let target = focus ?? pendingFocusForRow(sessionId)
+        chatOpenFocus = target.map {
+            ChatOpenFocus(sessionId: sessionId, target: $0, token: UUID())
         }
         if usesSplitNavigation {
             tabletNavigation.open(sessionId)
@@ -298,15 +318,37 @@ struct HomeView: View {
         }
     }
 
-    private func chat(_ sessionId: String) -> some View {
-        ChatView(session: session, sessionId: sessionId) { superseding in
-            if usesSplitNavigation {
-                tabletNavigation.supersede(sessionId, with: superseding)
-            } else if let last = path.indices.last, path[last] == sessionId {
-                path[last] = superseding
-            }
-            // A late response from a chat already left must not steal focus.
+    /// The row summary knows only counts/kinds; the chat resolves the exact
+    /// request once its detail arrives.
+    private func pendingFocusForRow(_ sessionId: String) -> ChatPendingFocus? {
+        guard listModel.rows.first(where: { $0.id == sessionId })?.status != nil else {
+            return nil
         }
+        return .firstAvailable
+    }
+
+    private func chat(_ sessionId: String) -> some View {
+        let focus = chatOpenFocus?.sessionId == sessionId ? chatOpenFocus : nil
+        return ChatView(
+            session: session,
+            sessionId: sessionId,
+            onNavigateToSession: { superseding in
+                if usesSplitNavigation {
+                    tabletNavigation.supersede(sessionId, with: superseding)
+                } else if let last = path.indices.last, path[last] == sessionId {
+                    path[last] = superseding
+                }
+                // A late response from a chat already left must not steal focus.
+            },
+            pendingFocus: focus?.target,
+            pendingFocusToken: focus?.token,
+            onPendingFocusConsumed: {
+                // A newer request (possibly for another session) is not ours.
+                if chatOpenFocus?.token == focus?.token {
+                    chatOpenFocus = nil
+                }
+            }
+        )
         .id(sessionId)
     }
 

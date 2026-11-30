@@ -81,12 +81,14 @@ final class NotificationRoutingTests: XCTestCase {
         let model = AppModel(registry: registry, credentialStore: try credentials([hubA, hubB]), performer: OwnerHTTP())
         XCTAssertEqual(model.state, .paired(activeHub: hubA))
 
-        model.openNotificationTarget(sessionId: "s-b", hubUrl: hubB)
+        model.openNotificationTarget(sessionId: "s-b", hubUrl: hubB, requestId: "req-9")
         XCTAssertEqual(model.state, .paired(activeHub: hubB))
         XCTAssertEqual(model.pendingOpenSessionId, "s-b")
+        XCTAssertEqual(model.pendingOpenRequestId, "req-9")
 
         // No located owner (or an unpaired one): stay on the active hub.
         model.openNotificationTarget(sessionId: "s-x", hubUrl: nil)
+        XCTAssertNil(model.pendingOpenRequestId, "a plain push clears an earlier request id")
         model.openNotificationTarget(sessionId: "s-y", hubUrl: "https://unpaired.example.com")
         XCTAssertEqual(model.state, .paired(activeHub: hubB))
         XCTAssertEqual(model.pendingOpenSessionId, "s-y")

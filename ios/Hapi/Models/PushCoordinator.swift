@@ -97,8 +97,9 @@ final class PushCoordinator: NSObject {
         let activeHubKnowsSession: @MainActor (String) -> Bool
         /// Tap-through navigation: switch to the owning hub when one was
         /// located (nil = stay on the active hub), then stash the target
-        /// session for the home screen (Android `pendingOpenSessionId`).
-        let openSession: @MainActor (_ sessionId: String, _ hubUrl: String?) -> Void
+        /// session (and the exact pending request, when the push names one)
+        /// for the home screen (Android `pendingOpenSessionId`).
+        let openSession: @MainActor (_ sessionId: String, _ hubUrl: String?, _ requestId: String?) -> Void
     }
 
     // MARK: - Observable state (Settings row)
@@ -375,7 +376,9 @@ extension PushCoordinator: UNUserNotificationCenterDelegate {
         }
         switch response.actionIdentifier {
         case UNNotificationDefaultActionIdentifier:
-            await openSession(payload.sessionId)
+            // Permission and input pushes both carry the request id; a plain
+            // ready push has none and the chat falls back to its first wait.
+            await openSession(payload.sessionId, requestId: payload.requestId)
         case ActionID.allow:
             guard payload.type == .permissionRequest, payload.supportsActions,
                   let requestId = payload.requestId else { return }
@@ -412,14 +415,14 @@ extension PushCoordinator: UNUserNotificationCenterDelegate {
     /// a session the active list does not know is located first (active hub
     /// first, like the actions). A miss or an unreachable owner falls back
     /// to the active hub.
-    private func openSession(_ sessionId: String) async {
+    private func openSession(_ sessionId: String, requestId: String?) async {
         guard let environment else { return }
         var owner: String?
         if hubsActiveFirst().count > 1, !environment.activeHubKnowsSession(sessionId),
            case .success(let hubUrl) = await actionRunner().locate(sessionId: sessionId) {
             owner = hubUrl
         }
-        environment.openSession(sessionId, owner)
+        environment.openSession(sessionId, owner, requestId)
     }
 
     private func actionRunner() -> PushActionRunner {

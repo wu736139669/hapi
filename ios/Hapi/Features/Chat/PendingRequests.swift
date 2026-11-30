@@ -42,6 +42,24 @@ struct ChatPendingRequest: Identifiable, Equatable {
     }
 }
 
+/// A pending-request jump requested before the chat's detail (and therefore
+/// the request dictionary) has loaded — a notification tap or a session-row
+/// attention icon. Resolved once per arriving detail, then discarded.
+enum ChatPendingFocus: Equatable {
+    /// The list row only carries counts/kinds: land on the first wait, with
+    /// async questions ahead of blocking approvals (they live in the
+    /// always-available bottom panel).
+    case firstAvailable
+    /// A notification names the exact request.
+    case request(String)
+}
+
+extension Array where Element == ChatPendingRequest {
+    var firstFocusTarget: ChatPendingRequest? {
+        first(where: \.isAsyncQuestion) ?? first
+    }
+}
+
 /// Build the synthetic tool call the existing question form expects. The
 /// request dictionary key (not the correlated tool id) is the reply target.
 func pendingRequestTool(_ request: ChatPendingRequest) -> ChatToolCall {

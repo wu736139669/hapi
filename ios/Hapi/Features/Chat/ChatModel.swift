@@ -234,9 +234,14 @@ final class ChatModel {
     /// Transient row highlight after a pending-request jump.
     private(set) var highlightedRowID: String?
     @ObservationIgnored private var highlightTask: Task<Void, Never>?
+    /// Jump requested by a notification tap or session-row attention icon
+    /// before the detail (and its request dictionary) was loaded.
+    @ObservationIgnored private var deferredPendingFocus: ChatPendingFocus?
 
     /// Route a pending-request selection to the bottom panel (async input) or
     /// to its correlated transcript row (blocking permission / inline question).
+    /// A target that is not live yet waits for the next detail application
+    /// instead of being dropped (cold notification start).
     func focusPendingRequest(_ id: String) {
         guard let request = pendingRequests.first(where: { $0.id == id }) else { return }
         if request.isAsyncQuestion {
@@ -251,6 +256,42 @@ final class ChatModel {
         scrollTargetRowID = rowID
         scrollTargetToken += 1
         flashRow(rowID)
+    }
+
+    /// Queue a pending-request jump; resolves immediately when the detail is
+    /// already loaded, otherwise on the next `apply` that carries it.
+    func requestPendingFocus(_ focus: ChatPendingFocus) {
+        deferredPendingFocus = focus
+        resolveDeferredPendingFocus(hasDetail: hub.sessionStore.detail(for: sessionId) != nil)
+    }
+
+    private func resolveDeferredPendingFocus(hasDetail: Bool) {
+        guard let focus = deferredPendingFocus else { return }
+        // Summary requests carry no arguments: whether a request is an async
+        // question is only knowable from detail. A failed detail load falls
+        // back to the summary (blocking treatment only).
+        guard hasDetail || detailLoadFailed else { return }
+        switch focus {
+        case .request(let id):
+            guard let request = pendingRequests.first(where: { $0.id == id }) else {
+                // Detail is authoritative: an absent request was answered or
+                // expired elsewhere; opening the chat is still correct.
+                if hasDetail { deferredPendingFocus = nil }
+                return
+            }
+            // A blocking request needs its row; wait until the transcript
+            // settles so a cold start does not report "outside history".
+            guard request.isAsyncQuestion || !isInitialLoading else { return }
+            deferredPendingFocus = nil
+            focusPendingRequest(id)
+        case .firstAvailable:
+            let hasAsync = pendingRequests.contains(where: \.isAsyncQuestion)
+            guard hasAsync || !isInitialLoading else { return }
+            deferredPendingFocus = nil
+            if let target = pendingRequests.firstFocusTarget {
+                focusPendingRequest(target.id)
+            }
+        }
     }
 
     func clearPendingQuestionTarget() {
@@ -851,6 +892,8 @@ final class ChatModel {
 
         readThroughRevision = window.readThroughRevision
         renderedReadState = SessionReadState.merge(detail?.readState, summary?.readState)
+        // After isInitialLoading settles: a blocking target waits for rows.
+        resolveDeferredPendingFocus(hasDetail: detail != nil)
     }
 
     // MARK: - Header derivation (Android `buildHeader` port)
