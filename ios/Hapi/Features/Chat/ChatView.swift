@@ -383,6 +383,10 @@ struct ChatView: View {
         .onChange(of: scenePhase == .active && model.followsReadableTail, initial: true) { _, following in
             model.setTailFollowing(following)
         }
+        // The screen's own surface. Tool/message inspectors retain separately;
+        // closing this chat releases the session pipe and its SSE observer.
+        .onAppear { model.retainSurface("chat") }
+        .onDisappear { model.releaseSurface("chat") }
     }
 
     private var exportPromptTitle: Text {
