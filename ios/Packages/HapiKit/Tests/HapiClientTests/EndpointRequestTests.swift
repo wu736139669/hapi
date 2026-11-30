@@ -223,6 +223,27 @@ struct EndpointRequestTests {
         #expect(account.buckets.first?.group == nil)
     }
 
+    @Test func sessionContentSearchPostsScopedQuery() async throws {
+        let harness = try makeHarness(jwt: freshJWT())
+        await harness.performer.enqueue(
+            json: "{\"results\":[],\"hasPotentiallyIncompleteResults\":true}"
+        )
+        let response = try await harness.client.searchSessionContent(
+            query: "needle",
+            sessionIds: ["s-1", "s-2"],
+            limit: 50
+        )
+        let request = await harness.performer.requests.first
+        #expect(request?.url?.absoluteString == "\(testHubURLString)/api/sessions/content-search")
+        #expect(request?.httpMethod == "POST")
+        #expect(
+            bodyString(request)
+                == "{\"limit\":50,\"query\":\"needle\",\"sessionIds\":[\"s-1\",\"s-2\"]}"
+        )
+        #expect(response.results.isEmpty)
+        #expect(response.hasPotentiallyIncompleteResults)
+    }
+
     @Test func machineCodexModelsRequestAndRpcTargetMissing() async throws {
         let harness = try makeHarness(jwt: freshJWT())
         await harness.performer.enqueue(

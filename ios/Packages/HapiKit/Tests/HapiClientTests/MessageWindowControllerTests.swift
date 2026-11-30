@@ -827,6 +827,65 @@ struct MessageWindowControllerTests {
         #expect(state.newestPosition == nil)
         #expect(state.oldestPosition == MessagePosition(at: 1000, seq: 1))
     }
+
+    // MARK: - Search jump
+
+    @Test func focusMessageReplacesTheWindowWithContextAndEntersHistoryMode() async {
+        let provider = GatedMessagesProvider()
+        let initial = warmRecoveryWindow(id: "s", callStatus: "completed")
+        let controller = MessageWindowController(
+            sessionId: "s",
+            provider: provider,
+            initialState: initial
+        )
+        let page = MessageContextPage(
+            epoch: 1,
+            nextBeforeSeq: 4,
+            nextBeforeAt: 4000,
+            snapshotHeadSeq: 20,
+            snapshotHeadAt: 20_000,
+            hasMore: true
+        )
+        await provider.releaseContext(MessageContextResponse(
+            messages: [agentRow(id: "r-4", seq: 4, at: 4000), agentRow(id: "r-5", seq: 5, at: 5000)],
+            targetMessageId: "r-5",
+            page: page
+        ))
+
+        let focused = await controller.focusMessage("r-5")
+        #expect(focused)
+        let contextRequests = await provider.contextRequests
+        #expect(contextRequests == ["r-5"])
+
+        let state = await controller.state
+        #expect(state.messages.map(\.id) == ["r-4", "r-5"])
+        #expect(state.viewMode == .history)
+        #expect(state.epoch == 1)
+        #expect(state.hasMore)
+        #expect(state.oldestPosition == MessagePosition(at: 4000, seq: 4))
+        #expect(state.newestPosition == MessagePosition(at: 20_000, seq: 20))
+        #expect(state.historyVersion == initial.historyVersion + 1)
+        #expect(state.syncGeneration == initial.syncGeneration + 1)
+        #expect(state.requiresLatestReset)
+        #expect(!state.isSyncingTail)
+    }
+
+    @Test func focusMessageKeepsTheWindowWhenTheTargetNoLongerResolves() async {
+        let provider = GatedMessagesProvider()
+        let initial = warmRecoveryWindow(id: "s", callStatus: "completed")
+        let controller = MessageWindowController(
+            sessionId: "s",
+            provider: provider,
+            initialState: initial
+        )
+        await provider.releaseContext(nil)
+
+        let focused = await controller.focusMessage("gone")
+        #expect(!focused)
+        let state = await controller.state
+        #expect(state.messages.map(\.id) == initial.messages.map(\.id))
+        #expect(state.viewMode == .tail)
+    }
 }
 
 // MARK: - Gated transport

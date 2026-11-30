@@ -353,6 +353,43 @@ public enum MessageWindowLogic {
         return next
     }
 
+    /// Replace the window with the bounded context page centered on one
+    /// message (content search / jump-to-match). Unlike a latest page this
+    /// enters history mode, so the UI anchors at the target while older and
+    /// newer pages stay reachable. In-flight tail syncs are invalidated so
+    /// they cannot overwrite the context replace; optimistic queued rows are
+    /// preserved by identity.
+    public static func applyContextWindow(
+        _ previous: MessageWindowState,
+        messages: [WindowMessage],
+        page: MessageContextPage
+    ) -> MessageWindowState {
+        let retained = messages.filter { shouldRetainWindowMessage($0) }
+        let optimistic = previous.messages.filter { $0.isOptimistic }
+        let merged = MessageMerge.mergeMessages(optimistic, retained)
+        var next = settingMessages(previous, merged)
+        next.epoch = page.epoch
+        next.hasMore = page.hasMore
+        next.oldestPosition = pagePosition(at: page.nextBeforeAt, seq: page.nextBeforeSeq)
+            ?? derivePosition(retained, .oldest)
+        next.newestPosition = pagePosition(at: page.snapshotHeadAt, seq: page.snapshotHeadSeq)
+            ?? derivePosition(retained, .newest)
+        next.viewMode = .history
+        next.warning = nil
+        // The context page is not the live tail: a normal tail sync must not
+        // claim it is. "Back to latest" runs an allowingHistoryReset sync,
+        // which fetches and replaces this window with the current page.
+        next.requiresLatestReset = true
+        next.isSyncingTail = false
+        next.isLoadingMore = false
+        next.historyVersion = previous.historyVersion + 1
+        next.tailRevision = previous.tailRevision + 1
+        // Cancel responses from requests that started against the old window.
+        next.syncGeneration = previous.syncGeneration + 1
+        next.olderGeneration = previous.olderGeneration + 1
+        return next
+    }
+
     // MARK: - Tail sync
 
     /// Web `beginTailSync`: claim a new sync generation. The older generation

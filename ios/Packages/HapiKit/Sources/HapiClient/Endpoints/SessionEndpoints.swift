@@ -31,6 +31,25 @@ extension APIClient {
         return response.sessions
     }
 
+    /// `POST /api/sessions/content-search` — opt-in message-content search
+    /// across the given sessions (or every visible session when nil).
+    public func searchSessionContent(
+        query: String,
+        sessionIds: [String]? = nil,
+        limit: Int = 50
+    ) async throws -> SessionContentSearchResponse {
+        struct ContentSearchRequest: Encodable {
+            let query: String
+            let limit: Int
+            let sessionIds: [String]?
+        }
+        return try await request(
+            .post,
+            "/api/sessions/content-search",
+            body: ContentSearchRequest(query: query, limit: limit, sessionIds: sessionIds)
+        )
+    }
+
     /// `GET /api/sessions/:id`.
     public func session(id: String) async throws -> Session {
         let response: SessionResponse = try await request(

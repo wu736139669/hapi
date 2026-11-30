@@ -116,6 +116,13 @@ final class ChatSession {
         if !preservingHistory { Task { await controller.syncTail() } }
     }
 
+    /// Content-search jump: replace the window with the hub's bounded context
+    /// around one message. False when the message no longer resolves.
+    func focusMessage(_ messageId: String) async -> Bool {
+        guard let controller = windowController else { return false }
+        return await controller.focusMessage(messageId)
+    }
+
     /// Tears the session pipe down; the engine-side resume cursor is saved
     /// so a reopened chat for this session resumes where it left off.
     /// Idempotent — both the view's disappear and a hub shutdown call it.

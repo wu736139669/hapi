@@ -80,8 +80,18 @@ struct SessionListView: View {
             sessionList
         }
         .safeAreaInset(edge: .top, spacing: 0) {
-            if let summary = model.filterSummary {
-                SessionFilterSummary(summary: summary, onClear: model.clearFilters)
+            VStack(spacing: 0) {
+                if let summary = model.filterSummary {
+                    SessionFilterSummary(summary: summary, onClear: model.clearFilters)
+                }
+                if model.contentSearchIncomplete {
+                    Text("Some matches may be missing for this query.")
+                        .font(.system(size: metrics.detailSize))
+                        .foregroundStyle(theme.warning)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 4)
+                }
             }
         }
         .onChange(of: model.machineFilterIds, initial: true) { _, _ in
@@ -683,6 +693,18 @@ struct SessionListView: View {
             } description: {
                 Text("Pull to retry once you are back online.")
             }
+        } else if model.contentSearchLoading {
+            ContentUnavailableView {
+                Label("Searching conversation history…", systemImage: "text.magnifyingglass")
+            } description: {
+                Text("This can take a moment on a large hub.")
+            }
+        } else if model.contentSearchFailed {
+            ContentUnavailableView {
+                Label("Content search failed", systemImage: "exclamationmark.triangle")
+            } description: {
+                Text("Pull to retry, or switch to session search.")
+            }
         } else if model.isSearching {
             ContentUnavailableView.search(text: model.searchQuery)
         } else if model.hasActiveFilters {
@@ -866,7 +888,20 @@ struct SessionRowView: View {
     /// folder group. Routine activity lives on the icon badge.
     private var detailLine: some View {
         HStack(alignment: .center, spacing: 0) {
-            if let job = row.runningJob {
+            if let snippet = row.contentSnippet {
+                HStack(spacing: 4) {
+                    Image(systemName: "text.magnifyingglass")
+                        .font(.system(size: metrics.detailSize * 0.85))
+                        .accessibilityHidden(true)
+                    Text(verbatim: snippet)
+                        .lineLimit(1)
+                    if row.contentSearchTruncated {
+                        Image(systemName: "info.circle")
+                            .font(.system(size: metrics.detailSize * 0.8))
+                            .accessibilityLabel(Text("The indexed message was truncated"))
+                    }
+                }
+            } else if let job = row.runningJob {
                 AttachedJobLine(job: job)
             } else {
                 // Keep the same text line height when metadata is missing,

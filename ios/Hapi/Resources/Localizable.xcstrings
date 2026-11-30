@@ -7212,6 +7212,17 @@
         }
       }
     },
+    "This match is outside the loaded conversation. Scroll up to load it." : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "这个匹配不在已加载的会话中，请向上滚动加载。"
+          }
+        }
+      }
+    },
     "This request is outside the loaded conversation. Scroll up to load it." : {
       "extractionState" : "manual",
       "localizations" : {
@@ -8973,6 +8984,17 @@
         }
       }
     },
+    "Pull to retry, or switch to session search." : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "下拉重试，或切换到会话搜索。"
+          }
+        }
+      }
+    },
     "Pull to retry once you are back online." : {
       "extractionState" : "manual",
       "localizations" : {
@@ -10219,6 +10241,28 @@
         }
       }
     },
+    "Search message content" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "搜索消息内容"
+          }
+        }
+      }
+    },
+    "Search messages" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "搜索消息"
+          }
+        }
+      }
+    },
     "Search prompts" : {
       "extractionState" : "manual",
       "localizations" : {
@@ -10226,6 +10270,17 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "搜索提问"
+          }
+        }
+      }
+    },
+    "Search session names" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "搜索会话名称"
           }
         }
       }
@@ -10243,6 +10298,28 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "搜索会话"
+          }
+        }
+      }
+    },
+    "Searching conversation history…" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "正在搜索对话历史…"
+          }
+        }
+      }
+    },
+    "This can take a moment on a large hub." : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Hub 较大时可能需要一点时间。"
           }
         }
       }
@@ -11063,6 +11140,17 @@
         }
       }
     },
+    "Some matches may be missing for this query." : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "此查询可能缺少部分匹配结果。"
+          }
+        }
+      }
+    },
     "Sort & Filter" : {
       "extractionState" : "manual",
       "localizations" : {
@@ -11654,6 +11742,17 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Hub 使用协议 v%lld，本应用支持 v%lld。请升级较旧的一方后重试。"
+          }
+        }
+      }
+    },
+    "The indexed message was truncated" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "已索引的消息被截断"
           }
         }
       }
@@ -13865,6 +13964,28 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "后面的消息会从当前会话中移除。"
+          }
+        }
+      }
+    },
+    "Content" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "内容"
+          }
+        }
+      }
+    },
+    "Content search failed" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "内容搜索失败"
           }
         }
       }

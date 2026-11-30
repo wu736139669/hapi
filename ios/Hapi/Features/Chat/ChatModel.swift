@@ -8,6 +8,18 @@ import UIKit
 import UniformTypeIdentifiers
 
 /// Chat top-bar state: title cascade + status dot + meta line.
+/// A message-content search hit to reveal once its transcript row exists.
+struct ChatSearchTarget: Equatable {
+    let messageId: String
+    let query: String
+}
+
+/// One-shot navigation target carried into a chat by the list/home layer.
+enum ChatOpenTarget: Equatable {
+    case pending(ChatPendingFocus)
+    case search(ChatSearchTarget)
+}
+
 struct ChatHeaderUI: Equatable {
     var title: String
     /// "Flavor · machine · worktree" meta line; nil when nothing is known.
@@ -241,6 +253,9 @@ final class ChatModel {
     /// Jump requested by a notification tap or session-row attention icon
     /// before the detail (and its request dictionary) was loaded.
     @ObservationIgnored private var deferredPendingFocus: ChatPendingFocus?
+    /// Content-search hit waiting for the context replace to reach the pipeline.
+    @ObservationIgnored private var deferredSearchTarget: ChatSearchTarget?
+    @ObservationIgnored private var searchFocusTask: Task<Void, Never>?
 
     /// Route a pending-request selection to the bottom panel (async input) or
     /// to its correlated transcript row (blocking permission / inline question).
@@ -296,6 +311,70 @@ final class ChatModel {
                 focusPendingRequest(target.id)
             }
         }
+    }
+
+    /// Reveal a content-search hit. When the row is already loaded this is a
+    /// direct scroll; otherwise load the hub's bounded context around the
+    /// message (content search can reach far outside the tail window).
+    func requestSearchFocus(_ target: ChatSearchTarget) {
+        searchFocusTask?.cancel()
+        if focusLoadedSearchTarget(target) { return }
+        searchFocusTask = Task { [weak self] in
+            guard let self else { return }
+            // ChatSession opens the window asynchronously after onAppear.
+            for _ in 0..<30 where self.chat.windowController == nil {
+                try? await Task.sleep(for: .milliseconds(100))
+                if Task.isCancelled { return }
+            }
+            guard let controller = self.chat.windowController else { return }
+            let loaded = await controller.focusMessage(target.messageId)
+            guard !Task.isCancelled, self.isActive else { return }
+            if loaded {
+                self.deferredSearchTarget = target
+                // The context replace may already have published before this
+                // task resumed; make sure one apply resolves the target.
+                self.scheduleRecompute()
+            } else {
+                self.showNotice(String(localized: "This match is outside the loaded conversation. Scroll up to load it."))
+            }
+        }
+    }
+
+    /// Returns true when the hit was already in the loaded transcript.
+    private func focusLoadedSearchTarget(_ target: ChatSearchTarget) -> Bool {
+        guard let block = blocks.first(where: { $0.stableId == target.messageId }) else {
+            return false
+        }
+        focusRow(block.stableId)
+        return true
+    }
+
+    private func resolveDeferredSearchTarget() {
+        guard let target = deferredSearchTarget, !isInitialLoading else { return }
+        deferredSearchTarget = nil
+        if focusLoadedSearchTarget(target) { return }
+        if let match = blocks.last(where: {
+            searchableText($0).localizedCaseInsensitiveContains(target.query)
+        }) {
+            focusRow(match.stableId)
+            return
+        }
+        showNotice(String(localized: "This match is outside the loaded conversation. Scroll up to load it."))
+    }
+
+    private func searchableText(_ visible: VisibleChatBlock) -> String {
+        guard case .block(let block) = visible else { return "" }
+        switch block {
+        case .userText(let user): return user.text
+        case .agentText(let agent): return agent.text
+        default: return ""
+        }
+    }
+
+    private func focusRow(_ id: String) {
+        scrollTargetRowID = id
+        scrollTargetToken += 1
+        flashRow(id)
     }
 
     func clearPendingQuestionTarget() {
@@ -561,6 +640,9 @@ final class ChatModel {
         jumpTask?.cancel()
         jumpTask = nil
         isJumpingToLatest = false
+        searchFocusTask?.cancel()
+        searchFocusTask = nil
+        deferredSearchTarget = nil
         noticeTask?.cancel()
         noticeTask = nil
         // Discard an in-flight take — the mic must not stay hot off-screen
@@ -920,6 +1002,7 @@ final class ChatModel {
         renderedReadState = SessionReadState.merge(detail?.readState, summary?.readState)
         // After isInitialLoading settles: a blocking target waits for rows.
         resolveDeferredPendingFocus(hasDetail: detail != nil)
+        resolveDeferredSearchTarget()
     }
 
     // MARK: - Header derivation (Android `buildHeader` port)

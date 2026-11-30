@@ -41,12 +41,13 @@ struct ChatView: View {
     /// Resume/reopen handed back a superseding session id — the host swaps
     /// its navigation entry (HomeView replaces the path element).
     private let onNavigateToSession: ((String) -> Void)?
-    /// Pending-request jump carried in by a notification tap or a session-row
-    /// attention icon. `token` re-fires when the same session is already open
-    /// in a split view; the host clears the request after consumption.
-    private let pendingFocus: ChatPendingFocus?
-    private let pendingFocusToken: UUID?
-    private let onPendingFocusConsumed: (() -> Void)?
+    /// One-shot jump carried in by a notification tap, a session-row
+    /// attention icon, or a content-search hit. `token` re-fires when the
+    /// same session is already open in a split view; the host clears the
+    /// request after consumption.
+    private let openTarget: ChatOpenTarget?
+    private let openTargetToken: UUID?
+    private let onOpenTargetConsumed: (() -> Void)?
 
     /// Kept for the files/viewer pushes (the model owns its own reference).
     private let session: HubSession
@@ -71,17 +72,17 @@ struct ChatView: View {
         session: HubSession,
         sessionId: String,
         onNavigateToSession: ((String) -> Void)? = nil,
-        pendingFocus: ChatPendingFocus? = nil,
-        pendingFocusToken: UUID? = nil,
-        onPendingFocusConsumed: (() -> Void)? = nil
+        openTarget: ChatOpenTarget? = nil,
+        openTargetToken: UUID? = nil,
+        onOpenTargetConsumed: (() -> Void)? = nil
     ) {
         self.init(
             session: session,
             model: ChatModel(session: session, sessionId: sessionId),
             onNavigateToSession: onNavigateToSession,
-            pendingFocus: pendingFocus,
-            pendingFocusToken: pendingFocusToken,
-            onPendingFocusConsumed: onPendingFocusConsumed
+            openTarget: openTarget,
+            openTargetToken: openTargetToken,
+            onOpenTargetConsumed: onOpenTargetConsumed
         )
     }
 
@@ -89,18 +90,18 @@ struct ChatView: View {
         session: HubSession,
         model: ChatModel,
         onNavigateToSession: ((String) -> Void)? = nil,
-        pendingFocus: ChatPendingFocus? = nil,
-        pendingFocusToken: UUID? = nil,
-        onPendingFocusConsumed: (() -> Void)? = nil
+        openTarget: ChatOpenTarget? = nil,
+        openTargetToken: UUID? = nil,
+        onOpenTargetConsumed: (() -> Void)? = nil
     ) {
         _model = State(initialValue: model)
         _configModel = State(initialValue: SessionConfigModel(interactor: model.interactor))
         self.session = session
         self.sessionId = model.sessionId
         self.onNavigateToSession = onNavigateToSession
-        self.pendingFocus = pendingFocus
-        self.pendingFocusToken = pendingFocusToken
-        self.onPendingFocusConsumed = onPendingFocusConsumed
+        self.openTarget = openTarget
+        self.openTargetToken = openTargetToken
+        self.onOpenTargetConsumed = onOpenTargetConsumed
     }
 
     private var content: some View {
@@ -120,14 +121,19 @@ struct ChatView: View {
                 ChatTranscriptView(model: model)
             }
         }
-        // A notification tap or row attention icon can target this chat
-        // before its detail loads; the model keeps the jump queued until the
-        // request dictionary arrives. `token` covers the same session already
-        // being open in a split view.
-        .task(id: pendingFocusToken) {
-            guard let pendingFocus else { return }
-            model.requestPendingFocus(pendingFocus)
-            onPendingFocusConsumed?()
+        // A notification tap, row attention icon, or content-search hit can
+        // target this chat before its data loads; the model keeps the jump
+        // queued until it can resolve. `token` covers the same session
+        // already being open in a split view.
+        .task(id: openTargetToken) {
+            guard let openTarget else { return }
+            switch openTarget {
+            case .pending(let focus):
+                model.requestPendingFocus(focus)
+            case .search(let target):
+                model.requestSearchFocus(target)
+            }
+            onOpenTargetConsumed?()
         }
         .sheet(isPresented: $outlineOpen) {
             ConversationOutlineSheet(items: model.conversationOutline) { id in

@@ -638,6 +638,32 @@ public actor MessageWindowController {
         update { MessageWindowLogic.cancelOlderLoad($0) }
     }
 
+    /// Replace the window with the hub's bounded context around one message
+    /// (content-search jump). Returns false when the message no longer
+    /// resolves; the caller then keeps the current window.
+    @discardableResult
+    public func focusMessage(_ messageId: String) async -> Bool {
+        do {
+            guard let response = try await provider.messageContext(
+                sessionId: sessionId,
+                messageId: messageId
+            ) else { return false }
+            guard !Task.isCancelled else { return false }
+            let messages = response.messages.map { WindowMessage(wire: $0) }
+            update {
+                MessageWindowLogic.applyContextWindow(
+                    $0,
+                    messages: messages,
+                    page: response.page
+                )
+            }
+            persist()
+            return true
+        } catch {
+            return false
+        }
+    }
+
     // MARK: - SSE ingest
 
     /// Route one message-stream SSE event into this window. The caller

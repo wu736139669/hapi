@@ -30,6 +30,10 @@ struct SessionRowUI: Identifiable, Equatable {
     }
     /// Only a running job is shown; finished ones leave no trace on the row.
     var runningJob: AttachedJob? { summary.runningAttachedJob }
+    /// Message-content search context; replaces the project line while a
+    /// content query is active (the row keeps its two-line contract).
+    var contentSnippet: String?
+    var contentSearchTruncated: Bool
 }
 
 extension SessionSummary {
@@ -250,6 +254,13 @@ enum SessionListStatus: Hashable {
     }
 }
 
+/// Search scope: the local title/project/machine index, or the hub's opt-in
+/// message-content index.
+enum SessionSearchScope: String, Equatable {
+    case metadata
+    case content
+}
+
 /// Transient, per-home filters. Add future dimensions here, not to navigation.
 /// Ordering is a persisted preference instead (`SessionListOrderPrefs`).
 struct SessionListFilters: Equatable, Hashable {
@@ -278,11 +289,34 @@ final class SessionListModel {
     /// Reopen follows a superseding id with the composer draft (web
     /// `transferComposerDraftThenNavigate`).
     private let drafts: (any ChatDrafts)?
+    /// Hub message-content search; nil in tests that only exercise the local
+    /// metadata index.
+    private let contentSearch: ((String, [String]) async throws -> SessionContentSearchResponse)?
 
     /// Not persisted: a new home / hub starts with all sessions.
-    private(set) var filters = SessionListFilters()
+    private(set) var filters = SessionListFilters() {
+        didSet {
+            if filters != oldValue, isContentSearchActive {
+                scheduleContentSearch(immediate: true)
+            }
+        }
+    }
     /// Text search (`.searchable`); ranks by relevance while non-blank.
-    var searchQuery = ""
+    var searchQuery = "" {
+        didSet {
+            if searchQuery != oldValue { scheduleContentSearch() }
+        }
+    }
+    var searchScope: SessionSearchScope = .metadata {
+        didSet {
+            if searchScope != oldValue { scheduleContentSearch(immediate: true) }
+        }
+    }
+    private(set) var contentSearchResponse: SessionContentSearchResponse?
+    private(set) var contentSearchLoading = false
+    private(set) var contentSearchFailed = false
+    @ObservationIgnored private var contentSearchTask: Task<Void, Never>?
+    @ObservationIgnored private var contentSearchGeneration = 0
     /// The split detail's session stays listed under the unread lens.
     var selectedSessionId: String?
     private(set) var isRefreshing = false
@@ -296,10 +330,18 @@ final class SessionListModel {
     var actionError: String?
 
     convenience init(session: HubSession) {
+        let api = session.api
         self.init(
             sessionStore: session.sessionStore, machineStore: session.machineStore,
             lastSeenStore: session.lastSeenStore, orderPrefs: .shared, hubUrl: session.hubUrl,
-            drafts: UserDefaultsChatDrafts(scope: session.hubUrl)
+            drafts: UserDefaultsChatDrafts(scope: session.hubUrl),
+            contentSearch: { query, sessionIds in
+                try await api.searchSessionContent(
+                    query: query,
+                    sessionIds: sessionIds,
+                    limit: min(100, max(50, sessionIds.count))
+                )
+            }
         )
     }
 
@@ -312,7 +354,8 @@ final class SessionListModel {
         personalPins: PersonalPinStore = .shared,
         orderPrefs: SessionListOrderPrefs? = nil,
         hubUrl: String,
-        drafts: (any ChatDrafts)? = nil
+        drafts: (any ChatDrafts)? = nil,
+        contentSearch: ((String, [String]) async throws -> SessionContentSearchResponse)? = nil
     ) {
         self.sessionStore = sessionStore
         self.machineStore = machineStore
@@ -321,6 +364,7 @@ final class SessionListModel {
         self.orderPrefs = orderPrefs ?? SessionListOrderPrefs(defaults: nil)
         self.hubUrl = hubUrl
         self.drafts = drafts
+        self.contentSearch = contentSearch
     }
 
     // MARK: - Derived state
@@ -409,8 +453,25 @@ final class SessionListModel {
     /// Filters or a non-default order: the menu button is tinted.
     var isCustomized: Bool { hasActiveFilters || !order.isDefault }
 
+    var isContentSearchActive: Bool {
+        searchScope == .content
+            && !searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
     var isSearching: Bool {
-        !searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        if searchScope == .content { return isContentSearchActive }
+        return !searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    /// The hub match behind a content-search row (nil in metadata scope).
+    func contentSearchMatch(for sessionId: String) -> SessionContentMatch? {
+        guard isContentSearchActive else { return nil }
+        return contentSearchResponse?.results.first { $0.session.id == sessionId }?.match
+    }
+
+    /// The hub may omit content hidden by an indexing optimization.
+    var contentSearchIncomplete: Bool {
+        isContentSearchActive && contentSearchResponse?.hasPotentiallyIncompleteResults == true
     }
 
     /// Never render an invalid filter, even before the view reconciles it.
@@ -508,6 +569,34 @@ final class SessionListModel {
     /// order as tie-break as on web, keeping pin sections so the Pinned header
     /// still applies.
     var rows: [SessionRowUI] {
+        if isContentSearchActive { return contentSearchRows() }
+        let readState = lastSeenStore.state
+        let followedTails = lastSeenStore.followedTails
+        var visible = filteredSessions()
+        if isSearching {
+            let labels = Dictionary(uniqueKeysWithValues: machineFilters.map { ($0.id, $0.label) })
+            if let index = SessionListSearch.scoreIndex(sessions: visible, query: searchQuery, machineLabel: { id in
+                labels[id ?? unknownMachineFilterId] ?? ""
+            }) {
+                visible = SessionListSearch.rank(visible, by: index)
+            }
+        } else if order != .base {
+            // The store already keeps the base order.
+            visible = sortSessionSummaries(visible, order: order)
+        }
+        let machineLabels = Dictionary(uniqueKeysWithValues: machineFilters.map { ($0.id, $0.label) })
+        return visible.map { summary in
+            makeRow(
+                summary,
+                machineLabels: machineLabels,
+                unread: LastSeenStore.isUnread(summary, state: readState, followedTails: followedTails)
+            )
+        }
+    }
+
+    /// Machine → status → unread lens. Text ranking is applied on top; the
+    /// content-search request is scoped to the same visible set.
+    private func filteredSessions() -> [SessionSummary] {
         let readState = lastSeenStore.state
         let followedTails = lastSeenStore.followedTails
         let activeFilter = activeMachineFilter
@@ -524,31 +613,97 @@ final class SessionListModel {
                     || LastSeenStore.isUnread(summary, state: readState, followedTails: followedTails)
             }
         }
-        if isSearching {
-            let labels = Dictionary(uniqueKeysWithValues: machineFilters.map { ($0.id, $0.label) })
-            if let index = SessionListSearch.scoreIndex(sessions: visible, query: searchQuery, machineLabel: { id in
-                labels[id ?? unknownMachineFilterId] ?? ""
-            }) {
-                visible = SessionListSearch.rank(visible, by: index)
-            }
-        } else if order != .base {
-            // The store already keeps the base order.
-            visible = sortSessionSummaries(visible, order: order)
-        }
+        return visible
+    }
+
+    private func makeRow(
+        _ summary: SessionSummary,
+        machineLabels: [String: String],
+        unread: Bool,
+        snippet: String? = nil,
+        truncated: Bool = false
+    ) -> SessionRowUI {
+        let worktree = summary.metadata?.worktree?.name
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return SessionRowUI(
+            summary: summary,
+            title: Self.sessionTitle(summary),
+            project: Self.projectLabel(summary),
+            machine: summary.metadata?.machineId.flatMap { machineLabels[$0] }
+                ?? machineLabels[unknownMachineFilterId],
+            worktree: worktree?.isEmpty == false ? worktree : nil,
+            flavor: summary.metadata?.flavor,
+            unread: unread,
+            contentSnippet: snippet,
+            contentSearchTruncated: truncated
+        )
+    }
+
+    /// Server-ordered content hits. The response's own summaries replace the
+    /// locally cached rows (a hit may be older than the capped local list),
+    /// while the configured filters were already applied to the request's id
+    /// scope.
+    private func contentSearchRows() -> [SessionRowUI] {
+        guard let response = contentSearchResponse else { return [] }
+        let readState = lastSeenStore.state
+        let followedTails = lastSeenStore.followedTails
         let machineLabels = Dictionary(uniqueKeysWithValues: machineFilters.map { ($0.id, $0.label) })
-        return visible.map { summary in
-            let worktree = summary.metadata?.worktree?.name
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-            return SessionRowUI(
-                summary: summary,
-                title: Self.sessionTitle(summary),
-                project: Self.projectLabel(summary),
-                machine: summary.metadata?.machineId.flatMap { machineLabels[$0] }
-                    ?? machineLabels[unknownMachineFilterId],
-                worktree: worktree?.isEmpty == false ? worktree : nil,
-                flavor: summary.metadata?.flavor,
-                unread: LastSeenStore.isUnread(summary, state: readState, followedTails: followedTails)
+        return response.results.map { result in
+            makeRow(
+                result.session,
+                machineLabels: machineLabels,
+                unread: LastSeenStore.isUnread(result.session, state: readState, followedTails: followedTails),
+                snippet: result.match.snippet,
+                truncated: result.match.truncated
             )
+        }
+    }
+
+    /// Debounced hub content search over the currently visible sessions. The
+    /// generation guard keeps a slow response for an older query from
+    /// replacing a newer one.
+    private func scheduleContentSearch(immediate: Bool = false) {
+        contentSearchTask?.cancel()
+        contentSearchGeneration += 1
+        let generation = contentSearchGeneration
+        guard isContentSearchActive, let contentSearch else {
+            contentSearchResponse = nil
+            contentSearchLoading = false
+            contentSearchFailed = false
+            return
+        }
+        contentSearchResponse = nil
+        contentSearchFailed = false
+        contentSearchLoading = true
+        let query = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        let sessionIds = filteredSessions().map(\.id)
+        guard !sessionIds.isEmpty else {
+            contentSearchResponse = SessionContentSearchResponse(
+                results: [],
+                hasPotentiallyIncompleteResults: false
+            )
+            contentSearchLoading = false
+            return
+        }
+        contentSearchTask = Task { [weak self] in
+            if !immediate {
+                try? await Task.sleep(for: .milliseconds(300))
+            }
+            guard !Task.isCancelled else { return }
+            do {
+                let response = try await contentSearch(query, sessionIds)
+                guard let self, !Task.isCancelled,
+                      self.contentSearchGeneration == generation else { return }
+                self.contentSearchResponse = response
+                self.contentSearchLoading = false
+                self.contentSearchFailed = false
+            } catch {
+                guard let self, !Task.isCancelled,
+                      self.contentSearchGeneration == generation else { return }
+                self.contentSearchResponse = nil
+                self.contentSearchLoading = false
+                self.contentSearchFailed = true
+            }
         }
     }
 
