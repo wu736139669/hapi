@@ -15,7 +15,11 @@ struct ChatView: View {
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @Environment(\.scenePhase) private var scenePhase
     @State private var model: ChatModel
-    /// Adaptive session settings (toolbar gear).
+    /// Adaptive session settings (toolbar gear). The model lives with the
+    /// screen: rebuilding it from ChatView's body during streaming churned
+    /// allocations and could reset the sheet's selected detent.
+    @State private var configModel: SessionConfigModel
+    @State private var configDetent: PresentationDetent = .medium
     @State private var configOpen = false
     /// Files browser push (toolbar folder, A-M4a).
     @State private var filesOpen = false
@@ -67,6 +71,7 @@ struct ChatView: View {
 
     init(session: HubSession, model: ChatModel, onNavigateToSession: ((String) -> Void)? = nil) {
         _model = State(initialValue: model)
+        _configModel = State(initialValue: SessionConfigModel(interactor: model.interactor))
         self.session = session
         self.sessionId = model.sessionId
         self.onNavigateToSession = onNavigateToSession
@@ -154,7 +159,7 @@ struct ChatView: View {
             // switches, everything else behind one menu.
             ToolbarItem(placement: .topBarTrailing) {
                 SessionConfigButton(isPresented: $configOpen) {
-                    SessionConfigView(interactor: model.interactor, notice: model.notice)
+                    SessionConfigView(model: configModel, notice: model.notice, detent: $configDetent)
                 }
             }
             ToolbarItem(placement: .topBarTrailing) {
