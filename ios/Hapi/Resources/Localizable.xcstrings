@@ -3395,6 +3395,28 @@
         }
       }
     },
+    "Concise" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "精简"
+          }
+        }
+      }
+    },
+    "Concise view" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "精简视图"
+          }
+        }
+      }
+    },
     "Connected" : {
       "extractionState" : "manual",
       "localizations" : {
@@ -10898,6 +10920,17 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "显示全部 %lld 行"
+          }
+        }
+      }
+    },
+    "Show full details" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "显示完整细节"
           }
         }
       }

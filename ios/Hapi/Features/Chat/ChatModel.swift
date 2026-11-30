@@ -70,6 +70,14 @@ final class ChatModel {
     // MARK: Published render state
 
     private(set) var blocks: [VisibleChatBlock] = []
+    /// Persisted "keep only prompts, final answers and attention" lens.
+    private(set) var conciseMode = UserDefaults.standard.bool(forKey: ChatModel.conciseModeDefaultsKey)
+    static let conciseModeDefaultsKey = "hapi.chat.conciseMode"
+    /// Rows the transcript renders. `blocks` stays canonical for jumps,
+    /// outline, history points and pending-request row lookup.
+    var displayBlocks: [VisibleChatBlock] {
+        conciseMode ? ConciseChatView.filter(blocks) : blocks
+    }
     /// Reducer context usage for the composer meter; nil until a usage row
     /// appears in the current window.
     private(set) var latestUsage: LatestUsage?
@@ -318,6 +326,8 @@ final class ChatModel {
     /// message (content search can reach far outside the tail window).
     func requestSearchFocus(_ target: ChatSearchTarget) {
         searchFocusTask?.cancel()
+        // A matched message can be narration the concise lens hides.
+        setConciseMode(false)
         if focusLoadedSearchTarget(target) { return }
         searchFocusTask = Task { [weak self] in
             guard let self else { return }
@@ -674,6 +684,12 @@ final class ChatModel {
 
     func manageGoal(action: String, objective: String? = nil) {
         interactor.manageGoal(action: action, objective: objective)
+    }
+
+    func setConciseMode(_ enabled: Bool) {
+        guard conciseMode != enabled else { return }
+        conciseMode = enabled
+        UserDefaults.standard.set(enabled, forKey: Self.conciseModeDefaultsKey)
     }
 
     /// Plan/rate-limit windows for the composer strip. Nil when the runner

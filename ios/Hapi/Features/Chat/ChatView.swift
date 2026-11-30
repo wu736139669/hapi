@@ -259,6 +259,16 @@ struct ChatView: View {
                         Label("Conversation outline", systemImage: "list.bullet.rectangle")
                     }
                     Button {
+                        model.setConciseMode(!model.conciseMode)
+                    } label: {
+                        Label(
+                            model.conciseMode ? "Show full details" : "Concise view",
+                            systemImage: model.conciseMode
+                                ? "rectangle.expand.vertical"
+                                : "rectangle.compress.vertical"
+                        )
+                    }
+                    Button {
                         model.exportConversation()
                     } label: {
                         Label("Export Conversation…", systemImage: "square.and.arrow.up")

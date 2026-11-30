@@ -40,7 +40,7 @@ struct ChatTranscriptView: View {
 
     private var rows: [TranscriptRow] {
         var rows: [TranscriptRow] = [.history(model.historyPaging.phase, model.hasMore)]
-        for block in model.blocks {
+        for block in model.displayBlocks {
             if case .toolGroup(let group) = block {
                 rows.append(.group(ToolGroupPresentation(group)))
             } else {
