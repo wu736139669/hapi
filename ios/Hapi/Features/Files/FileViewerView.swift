@@ -31,19 +31,43 @@ struct FileViewerView: View {
     }
 
     var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 8) {
-                modeToggleRow
-                switch model.mode {
-                case .diff:
-                    diffContent
-                case .file:
-                    fileContent
+        Group {
+            if let html = htmlPreviewText {
+                VStack(spacing: 0) {
+                    modeToggleRow
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 8)
+                    HStack(spacing: 6) {
+                        Image(systemName: "lock.shield")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                        Text("Preview sandbox · scripts disabled")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                        Spacer(minLength: 0)
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.bottom, 6)
+                    Divider()
+                    HTMLPreviewView(html: FileContentHeuristics.prepareHTMLDocument(html))
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                }
+            } else {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 8) {
+                        modeToggleRow
+                        switch model.mode {
+                        case .diff:
+                            diffContent
+                        case .file:
+                            fileContent
+                        }
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 8)
+                    .frame(maxWidth: .infinity, alignment: .leading)
                 }
             }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 8)
-            .frame(maxWidth: .infinity, alignment: .leading)
         }
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
@@ -102,7 +126,8 @@ struct FileViewerView: View {
     private var modeToggleRow: some View {
         let hasDiff = isDiffReady
         let isMarkdownText = isMarkdownTextContent
-        if hasDiff || isMarkdownText || model.focusLine != nil {
+        let isHTMLText = model.isHTMLTextContent
+        if hasDiff || isMarkdownText || isHTMLText || model.focusLine != nil {
             HStack(spacing: 6) {
                 if hasDiff {
                     ModeChip(label: String(localized: "Diff"), selected: model.mode == .diff) {
@@ -132,6 +157,17 @@ struct FileViewerView: View {
                         model.setMarkdownPreview(true)
                     }
                 }
+                if isHTMLText && model.mode == .file {
+                    if hasDiff || isMarkdownText {
+                        Text(verbatim: "·").foregroundStyle(.secondary)
+                    }
+                    ModeChip(label: String(localized: "Source"), selected: !model.htmlPreview) {
+                        model.setHTMLPreview(false)
+                    }
+                    ModeChip(label: String(localized: "Preview"), selected: model.htmlPreview) {
+                        model.setHTMLPreview(true)
+                    }
+                }
                 if let line = model.focusLine {
                     Text("Line \(line, specifier: "%lld")")
                         .font(.caption2)
@@ -151,6 +187,12 @@ struct FileViewerView: View {
     private var isMarkdownTextContent: Bool {
         if case .text(_, _, let isMarkdown) = model.content { return isMarkdown }
         return false
+    }
+
+    /// Non-nil when the sandboxed preview should replace the scroll view.
+    private var htmlPreviewText: String? {
+        guard model.mode == .file, model.htmlPreview else { return nil }
+        return model.htmlText
     }
 
     // MARK: - Content

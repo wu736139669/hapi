@@ -69,6 +69,45 @@ public enum FileContentHeuristics {
         return ext == "md" || ext == "mdx"
     }
 
+    /// Web `isHtmlFile` (`file.tsx`): html / htm only.
+    public static func isHTMLFile(_ path: String) -> Bool {
+        let ext = fileExtension(of: path)
+        return ext == "html" || ext == "htm"
+    }
+
+    private static let responsiveViewportMeta =
+        #"<meta name="viewport" content="width=device-width, initial-scale=1">"#
+
+    /// Web `prepareHtmlDocument`: add a mobile viewport without changing a
+    /// document that already declares one.
+    public static func prepareHTMLDocument(_ content: String) -> String {
+        if content.range(
+            of: #"<meta\b[^>]*name\s*=\s*["']viewport["']"#,
+            options: [.regularExpression, .caseInsensitive]
+        ) != nil {
+            return content
+        }
+        if let head = content.range(
+            of: #"<head\b[^>]*>"#,
+            options: [.regularExpression, .caseInsensitive]
+        ) {
+            return content.replacingCharacters(
+                in: head,
+                with: String(content[head]) + "\n" + responsiveViewportMeta
+            )
+        }
+        if let html = content.range(
+            of: #"<html\b[^>]*>"#,
+            options: [.regularExpression, .caseInsensitive]
+        ) {
+            return content.replacingCharacters(
+                in: html,
+                with: String(content[html]) + "\n<head>" + responsiveViewportMeta + "</head>"
+            )
+        }
+        return "<!doctype html><html><head>\(responsiveViewportMeta)</head><body>\(content)</body></html>"
+    }
+
     /// Web `isBinaryContent`: NUL, or > 10% control chars (excluding \t \n \r).
     public static func isBinaryContent(_ content: String) -> Bool {
         if content.isEmpty { return false }
@@ -172,6 +211,8 @@ public final class FileViewerModel {
     public private(set) var content: ContentState = .loading
     /// Markdown files: render preview instead of source (web default: preview).
     public private(set) var markdownPreview = true
+    /// HTML files: render the sandboxed preview instead of source.
+    public private(set) var htmlPreview = true
     public private(set) var sizeBytes: Int?
     public private(set) var modifiedAt: Double?
     /// Requested line from a chat citation; shown as a hint chip (no
@@ -237,6 +278,19 @@ public final class FileViewerModel {
     public func setMarkdownPreview(_ preview: Bool) {
         markdownPreview = preview
     }
+
+    public func setHTMLPreview(_ preview: Bool) {
+        htmlPreview = preview
+    }
+
+    /// HTML source text, when this file is an HTML document (any mode).
+    public var htmlText: String? {
+        guard FileContentHeuristics.isHTMLFile(path),
+              case .text(let text, _, _) = content else { return nil }
+        return text
+    }
+
+    public var isHTMLTextContent: Bool { htmlText != nil }
 
     // MARK: - Diff
 

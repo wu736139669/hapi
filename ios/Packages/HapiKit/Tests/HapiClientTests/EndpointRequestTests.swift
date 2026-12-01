@@ -223,6 +223,43 @@ struct EndpointRequestTests {
         #expect(account.buckets.first?.group == nil)
     }
 
+    @Test func sessionShareCreateReadAndRevoke() async throws {
+        let harness = try makeHarness(jwt: freshJWT())
+        await harness.performer.enqueue(
+            json: "{\"share\":{\"id\":\"sh 1\",\"sessionId\":\"s-1\",\"shareToken\":\"tok\","
+                + "\"createdAt\":1,\"updatedAt\":2},\"accessCode\":\"123456\"}"
+        )
+        let created = try await harness.client.createSessionShare(sessionId: "s-1")
+        let createRequest = await harness.performer.requests.last
+        #expect(createRequest?.url?.absoluteString == "\(testHubURLString)/api/session-shares")
+        #expect(createRequest?.httpMethod == "POST")
+        #expect(bodyString(createRequest) == "{\"sessionId\":\"s-1\"}")
+        #expect(created.share.id == "sh 1")
+        #expect(created.accessCode == "123456")
+
+        await harness.performer.enqueue(
+            json: "{\"share\":{\"id\":\"sh 1\",\"sessionId\":\"s-1\",\"shareToken\":\"tok\","
+                + "\"createdAt\":1,\"updatedAt\":2}}"
+        )
+        let existing = try await harness.client.sessionShare(sessionId: "s 1")
+        let getRequest = await harness.performer.requests.last
+        #expect(
+            getRequest?.url?.absoluteString
+                == "\(testHubURLString)/api/session-shares/session/s%201"
+        )
+        #expect(getRequest?.httpMethod == "GET")
+        #expect(existing?.shareToken == "tok")
+
+        await harness.performer.enqueue(json: "{\"ok\":true}")
+        try await harness.client.revokeSessionShare(id: "sh 1")
+        let deleteRequest = await harness.performer.requests.last
+        #expect(
+            deleteRequest?.url?.absoluteString
+                == "\(testHubURLString)/api/session-shares/sh%201"
+        )
+        #expect(deleteRequest?.httpMethod == "DELETE")
+    }
+
     @Test func sessionContentSearchPostsScopedQuery() async throws {
         let harness = try makeHarness(jwt: freshJWT())
         await harness.performer.enqueue(

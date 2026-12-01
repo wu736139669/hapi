@@ -692,6 +692,20 @@ final class ChatModel {
         UserDefaults.standard.set(enabled, forKey: Self.conciseModeDefaultsKey)
     }
 
+    /// Public-share state for the current session; the sheet owns presentation.
+    func makeSessionShareModel() -> SessionShareModel {
+        let api = hub.api
+        return SessionShareModel(
+            sessionId: sessionId,
+            baseURL: api.baseURL,
+            service: SessionShareService(
+                load: { try await api.sessionShare(sessionId: $0) },
+                create: { try await api.createSessionShare(sessionId: $0) },
+                revoke: { try await api.revokeSessionShare(id: $0) }
+            )
+        )
+    }
+
     /// Plan/rate-limit windows for the composer strip. Nil when the runner
     /// lacks the capability or the hub/RPC has nothing to report.
     func loadAgentQuotas(refresh: Bool = false) async -> AgentQuotasResponse? {

@@ -35,6 +35,8 @@ struct ChatView: View {
     @State private var forkConfirmOpen = false
     @State private var historyOpen = false
     @State private var outlineOpen = false
+    @State private var shareOpen = false
+    @State private var shareModel: SessionShareModel
     /// Full session metadata behind the truncated nav subtitle.
     @State private var sessionInfoOpen = false
 
@@ -96,6 +98,7 @@ struct ChatView: View {
     ) {
         _model = State(initialValue: model)
         _configModel = State(initialValue: SessionConfigModel(interactor: model.interactor))
+        _shareModel = State(initialValue: model.makeSessionShareModel())
         self.session = session
         self.sessionId = model.sessionId
         self.onNavigateToSession = onNavigateToSession
@@ -140,6 +143,10 @@ struct ChatView: View {
                 model.focusOutlineItem(id)
             }
             .macSheetSizing()
+        }
+        .sheet(isPresented: $shareOpen) {
+            SessionShareSheet(model: shareModel)
+                .macSheetSizing()
         }
     }
 
@@ -274,6 +281,11 @@ struct ChatView: View {
                         Label("Export Conversation…", systemImage: "square.and.arrow.up")
                     }
                     .disabled(model.isExporting)
+                    Button {
+                        shareOpen = true
+                    } label: {
+                        Label("Share session…", systemImage: "link")
+                    }
                     Divider()
                     Button {
                         renameText = model.header.title

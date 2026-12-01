@@ -188,4 +188,42 @@ struct FileViewerModelTests {
         #expect(await settled(model))
         #expect(model.content == .binary)
     }
+
+    @Test func htmlFilesExposeTheirSourceAndDefaultToPreview() async {
+        let gateway = FakeFilesGateway()
+        await gateway.setDiffFile(GitCommandResponse(success: true, stdout: ""))
+        await gateway.setReadFile(FileReadResponse(success: true, content: b64("<h1>Hi</h1>")))
+        let model = makeModel(gateway, path: "site/index.html")
+        model.start()
+
+        #expect(await settled(model))
+        #expect(model.isHTMLTextContent)
+        #expect(model.htmlText == "<h1>Hi</h1>")
+        #expect(model.htmlPreview)
+        model.setHTMLPreview(false)
+        #expect(!model.htmlPreview)
+    }
+
+    @Test func prepareHtmlDocumentAddsAViewportOnlyWhenMissing() {
+        #expect(FileContentHeuristics.isHTMLFile("a/b.htm"))
+        #expect(!FileContentHeuristics.isHTMLFile("a/b.html.txt"))
+
+        let withViewport = #"<head><meta name="viewport" content="width=1024"></head>"#
+        #expect(FileContentHeuristics.prepareHTMLDocument(withViewport) == withViewport)
+
+        let withHead = "<html><head><title>x</title></head></html>"
+        let preparedHead = FileContentHeuristics.prepareHTMLDocument(withHead)
+        #expect(preparedHead.contains("<head>\n<meta name=\"viewport\""))
+        #expect(preparedHead.contains("<title>x</title>"))
+
+        let withHtmlOnly = "<html><body>x</body></html>"
+        let preparedHtml = FileContentHeuristics.prepareHTMLDocument(withHtmlOnly)
+        #expect(preparedHtml.contains("<html>\n<head><meta name=\"viewport\""))
+        #expect(preparedHtml.contains("<body>x</body>"))
+
+        let fragment = "<p>x</p>"
+        let preparedFragment = FileContentHeuristics.prepareHTMLDocument(fragment)
+        #expect(preparedFragment.hasPrefix("<!doctype html><html><head>"))
+        #expect(preparedFragment.contains("<body><p>x</p></body>"))
+    }
 }
