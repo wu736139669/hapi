@@ -49,6 +49,7 @@ const mocks = vi.hoisted(() => ({
     opencodeModels: [] as Array<{ modelId: string; name?: string }>,
     opencodeModelsLoading: false,
     claudeModels: [] as ClaudeModelSummary[],
+    claudeEndpointFiltered: false,
     nextModelValue: 'gpt-5.6-terra',
     refetchSessions: vi.fn(),
     addToast: vi.fn()
@@ -162,7 +163,10 @@ vi.mock('@/hooks/queries/useAgyModels', () => ({
     })
 }))
 vi.mock('@/hooks/queries/useClaudeModels', () => ({
-    useClaudeModels: () => ({ availableModels: mocks.claudeModels })
+    useClaudeModels: () => ({
+        availableModels: mocks.claudeModels,
+        endpointFiltered: mocks.claudeEndpointFiltered
+    })
 }))
 vi.mock('@/hooks/queries/useCursorModelsForMachine', () => ({
     useCursorModelsForMachine: () => ({
@@ -492,6 +496,7 @@ describe('NewSession launch preferences', () => {
         mocks.piModelsError = null
         mocks.agentAvailability = []
         mocks.claudeModels = []
+        mocks.claudeEndpointFiltered = false
         mocks.nextModelValue = 'gpt-5.6-terra'
         mocks.refetchSessions.mockReset()
         mocks.refetchSessions.mockResolvedValue(undefined)
@@ -901,6 +906,69 @@ describe('NewSession launch preferences', () => {
             'Opus 5.5',
             'Opus 4.7',
         ])
+    })
+
+    it('prefers the machine Claude catalog over the hand-kept custom list', async () => {
+        mocks.claudeModels = [
+            { value: 'default', displayName: 'Default (recommended)' },
+            { value: 'opus', displayName: 'deepseek-flash-1017' },
+        ]
+        const claudeApi = {
+            // Stale hub list kept from the previous gateway.
+            getClaudeCustomModels: vi.fn().mockResolvedValue({
+                models: ['deepseek-v4.1-flash[1m]']
+            })
+        } as unknown as ApiClient
+        savePreferredAgent('claude')
+
+        renderWithQuery(
+            <NewSession
+                api={claudeApi}
+                machines={[machine]}
+                initialMachineId="machine-1"
+                initialDirectory={'C:\\repo'}
+                onSuccess={mocks.onSuccess}
+                onCancel={() => {}}
+            />
+        )
+
+        await waitFor(() => {
+            expect(screen.getByTestId('model-options')).toHaveTextContent('deepseek-flash-1017')
+        })
+        expect(screen.getByTestId('model-options')).not.toHaveTextContent('deepseek-v4.1-flash[1m]')
+    })
+
+    it('drops a remembered Claude model the gateway no longer serves', async () => {
+        // The catalog was filtered against the gateway's real model ids, so a
+        // model missing from it is definitely unlaunchable.
+        mocks.claudeModels = [
+            { value: 'default', displayName: 'Default (recommended)' },
+            { value: 'opus', displayName: 'deepseek-flash-1017' },
+        ]
+        mocks.claudeEndpointFiltered = true
+        savePreferredAgent('claude')
+        savePreferredLaunchSettings('machine-1', 'claude', {
+            model: 'deepseek-v4.1-flash[1m]',
+            cursorSelectedBase: 'auto',
+            effort: 'auto',
+            modelReasoningEffort: 'default'
+        })
+
+        renderWithQuery(
+            <NewSession
+                api={api}
+                machines={[machine]}
+                initialMachineId="machine-1"
+                initialDirectory={'C:\\repo'}
+                onSuccess={mocks.onSuccess}
+                onCancel={() => {}}
+            />
+        )
+
+        await waitFor(() => {
+            expect(screen.getByTestId('model')).toHaveTextContent('auto')
+        })
+        expect(screen.getByTestId('model-options')).not.toHaveTextContent('deepseek-v4.1-flash[1m]')
     })
 
     it('drops a launch effort the newly picked Claude model does not offer', async () => {

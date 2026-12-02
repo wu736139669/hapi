@@ -23,6 +23,9 @@ vi.mock('@/claude/sdk/utils', () => ({
 
 import {
     _resetClaudeModelsCacheForTests,
+    _setEndpointModelLookupForTests,
+    fetchEndpointServedModelIds,
+    filterClaudeCatalogToEndpoint,
     listClaudeModels,
     parseClaudeModelsProbeLine,
 } from './claudeModels'
@@ -70,6 +73,9 @@ function lastChild(): FakeChild {
 
 beforeEach(() => {
     _resetClaudeModelsCacheForTests()
+    // Never touch a real gateway from a unit test: no endpoint override means
+    // "do not filter", which is what these catalog assertions expect.
+    _setEndpointModelLookupForTests(async () => null)
     children = []
     spawnMock.mockReset()
     spawnMock.mockImplementation(() => {
@@ -84,6 +90,7 @@ beforeEach(() => {
 })
 
 afterEach(() => {
+    _setEndpointModelLookupForTests(null)
     vi.useRealTimers()
 })
 
@@ -97,10 +104,10 @@ describe('parseClaudeModelsProbeLine', () => {
         ]))).toEqual({
             kind: 'models',
             models: [
-                { value: 'opus', displayName: 'Opus 5.5' },
-                { value: 'sonnet', displayName: 'Sonnet 5.5' },
-                { value: 'haiku', displayName: 'Haiku 5.5' },
-                { value: 'fable', displayName: 'Fable 5.1' },
+                { value: 'opus', resolvedModel: 'claude-opus-5-5', displayName: 'Opus 5.5' },
+                { value: 'sonnet', resolvedModel: 'claude-sonnet-5-5', displayName: 'Sonnet 5.5' },
+                { value: 'haiku', resolvedModel: 'claude-haiku-5-5', displayName: 'Haiku 5.5' },
+                { value: 'fable', resolvedModel: 'claude-fable-5-1', displayName: 'Fable 5.1' },
             ],
         })
     })
@@ -141,8 +148,8 @@ describe('parseClaudeModelsProbeLine', () => {
         expect(result).toEqual({
             kind: 'models',
             models: [
-                { value: 'opus', displayName: 'Opus 5.5', effortLevels: ['low', 'high'] },
-                { value: 'haiku', displayName: 'Haiku 4.5', effortLevels: [] },
+                { value: 'opus', resolvedModel: 'claude-opus-5-5', displayName: 'Opus 5.5', effortLevels: ['low', 'high'] },
+                { value: 'haiku', resolvedModel: 'claude-haiku-4-5', displayName: 'Haiku 4.5', effortLevels: [] },
                 { value: 'legacy', effortLevels: [] },
             ],
         })
@@ -153,7 +160,7 @@ describe('parseClaudeModelsProbeLine', () => {
             { value: 'opus', resolvedModel: 'claude-opus-5-5' },
         ]))
 
-        expect(result).toEqual({ kind: 'models', models: [{ value: 'opus' }] })
+        expect(result).toEqual({ kind: 'models', models: [{ value: 'opus', resolvedModel: 'claude-opus-5-5' }] })
     })
 
     it('leaves the levels unknown when the CLI supports effort but lists no levels', () => {
@@ -337,5 +344,110 @@ describe('listClaudeModels', () => {
         expect(() => child.stdin.emit('error', new Error('write EPIPE'))).not.toThrow()
         child.emit('close', null)
         await expect(pending).rejects.toThrow()
+    })
+})
+
+describe('filterClaudeCatalogToEndpoint', () => {
+    const catalog = [
+        { value: 'default' },
+        { value: 'opus', resolvedModel: 'deepseek-flash-1017' },
+        { value: 'sonnet', resolvedModel: 'deepseek-flash-1017' },
+        { value: 'fable', resolvedModel: 'claude-fable-5-1' },
+        { value: 'legacy' },
+    ]
+
+    it('drops aliases whose resolved model the endpoint does not serve', () => {
+        expect(filterClaudeCatalogToEndpoint(catalog, new Set(['deepseek-flash-1017'])))
+            .toEqual([
+                { value: 'default' },
+                { value: 'opus', resolvedModel: 'deepseek-flash-1017' },
+                { value: 'sonnet', resolvedModel: 'deepseek-flash-1017' },
+                // No resolution reported: unknown is not a failure.
+                { value: 'legacy' },
+            ])
+    })
+
+    it('does not filter when the endpoint catalog is unknown', () => {
+        expect(filterClaudeCatalogToEndpoint(catalog, null)).toEqual(catalog)
+        expect(filterClaudeCatalogToEndpoint(catalog, new Set())).toEqual(catalog)
+    })
+})
+
+describe('endpoint catalog after the CLI probe', () => {
+    it('reports only models the gateway serves', async () => {
+        _setEndpointModelLookupForTests(async () => new Set(['deepseek-flash-1017']))
+        const pending = listClaudeModels()
+        lastChild().respond([
+            { value: 'opus', resolvedModel: 'deepseek-flash-1017', displayName: 'deepseek-flash-1017' },
+            { value: 'fable', resolvedModel: 'claude-fable-5-1', displayName: 'Fable' },
+        ])
+
+        await expect(pending).resolves.toMatchObject({
+            success: true,
+            availableModels: [
+                { value: 'opus', resolvedModel: 'deepseek-flash-1017', displayName: 'deepseek-flash-1017' },
+            ],
+        })
+    })
+
+    it('keeps the whole catalog when the gateway cannot be asked', async () => {
+        _setEndpointModelLookupForTests(async () => null)
+        const pending = listClaudeModels()
+        lastChild().respond([OPUS_ROW])
+
+        await expect(pending).resolves.toMatchObject({
+            success: true,
+            availableModels: [{ value: 'opus', displayName: 'Opus 5.5' }],
+        })
+    })
+})
+
+describe('fetchEndpointServedModelIds', () => {
+    it('returns null without a gateway base URL or credentials', async () => {
+        await expect(fetchEndpointServedModelIds({})).resolves.toBeNull()
+        await expect(fetchEndpointServedModelIds({
+            ANTHROPIC_BASE_URL: 'https://gateway.test',
+        })).resolves.toBeNull()
+    })
+
+    it('reads the model ids the gateway answers', async () => {
+        const fetchMock = vi.fn(async () => new Response(JSON.stringify({
+            data: [{ id: 'deepseek-flash-1017' }, { id: 'deepseek-flash-1017-baidu' }],
+        }), { status: 200 }))
+        vi.stubGlobal('fetch', fetchMock)
+        try {
+            await expect(fetchEndpointServedModelIds({
+                ANTHROPIC_BASE_URL: 'https://gateway.test/',
+                ANTHROPIC_API_KEY: 'sk-test',
+            })).resolves.toEqual(new Set(['deepseek-flash-1017', 'deepseek-flash-1017-baidu']))
+            expect(fetchMock).toHaveBeenCalledWith(
+                'https://gateway.test/v1/models',
+                expect.objectContaining({ headers: expect.objectContaining({ 'x-api-key': 'sk-test' }) })
+            )
+        } finally {
+            vi.unstubAllGlobals()
+        }
+    })
+
+    it('returns null when the gateway answers with an error or garbage', async () => {
+        vi.stubGlobal('fetch', vi.fn(async () => new Response('nope', { status: 500 })))
+        try {
+            await expect(fetchEndpointServedModelIds({
+                ANTHROPIC_BASE_URL: 'https://gateway.test',
+                ANTHROPIC_API_KEY: 'sk-test',
+            })).resolves.toBeNull()
+        } finally {
+            vi.unstubAllGlobals()
+        }
+
+        vi.stubGlobal('fetch', vi.fn(async () => new Response('<html>', { status: 200 })))
+        try {
+            await expect(fetchEndpointServedModelIds({
+                ANTHROPIC_BASE_URL: 'https://gateway.test',
+                ANTHROPIC_API_KEY: 'sk-test',
+            })).resolves.toBeNull()
+        } finally {
+            vi.unstubAllGlobals()
+        }
     })
 })

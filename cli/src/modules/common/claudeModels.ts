@@ -21,6 +21,8 @@ interface CacheEntry {
 // cached: a user who just logged in should not wait out the TTL.
 const CACHE_TTL_MS = 5 * 60_000
 const PROBE_TIMEOUT_MS = 15_000
+/** Best-effort endpoint catalog fetch; a slow gateway must not delay the picker. */
+const ENDPOINT_MODELS_TIMEOUT_MS = 5_000
 const PROBE_REQUEST_ID = 'hapi-claude-models-probe'
 const cache = new Map<string, CacheEntry>()
 const inflight = new Map<string, Promise<ListClaudeModelsResponse>>()
@@ -102,6 +104,8 @@ function parseClaudeCatalog(rawModels: unknown): ClaudeModelSummary[] {
             continue
         }
         const model: ClaudeModelSummary = { value }
+        const resolvedModel = optionalString(row.resolvedModel)
+        if (resolvedModel) model.resolvedModel = resolvedModel
         const displayName = getClaudeModelDisplayName(row)
         if (displayName) model.displayName = displayName
         if (reportsEffortSupport && row.supportsEffort !== true) {
@@ -132,6 +136,80 @@ export function parseClaudeModelsProbeLine(line: string): ClaudeModelsProbeLineR
         return { kind: 'error', error: optionalString(response.error) ?? 'Claude rejected the model probe request' }
     }
     return { kind: 'models', models: parseClaudeCatalog(asRecord(response.response)?.models) }
+}
+
+/**
+ * Model ids the configured endpoint actually serves, from its `GET /v1/models`
+ * (the Anthropic-compatible catalog every ANTHROPIC_BASE_URL gateway exposes).
+ * Returns null when the endpoint cannot answer — a pure Anthropic login, a
+ * missing base URL, or a network failure. Null means "do not filter", so a
+ * probe failure never empties the picker.
+ */
+export async function fetchEndpointServedModelIds(
+    env: NodeJS.ProcessEnv = process.env
+): Promise<Set<string> | null> {
+    const baseUrl = env.ANTHROPIC_BASE_URL?.trim()
+    if (!baseUrl) {
+        // The stock Anthropic login serves exactly what the CLI reports.
+        return null
+    }
+    const apiKey = env.ANTHROPIC_API_KEY?.trim() || env.ANTHROPIC_AUTH_TOKEN?.trim()
+    if (!apiKey) {
+        return null
+    }
+    const controller = new AbortController()
+    const timer = setTimeout(() => controller.abort(), ENDPOINT_MODELS_TIMEOUT_MS)
+    try {
+        const response = await fetch(`${baseUrl.replace(/\/+$/, '')}/v1/models`, {
+            headers: {
+                // Gateways accept either header; send both so one is enough.
+                authorization: `Bearer ${apiKey}`,
+                'x-api-key': apiKey,
+                'anthropic-version': '2023-06-01',
+            },
+            signal: controller.signal,
+        })
+        if (!response.ok) {
+            return null
+        }
+        const body = asRecord(await response.json())
+        const data = body?.data
+        if (!Array.isArray(data)) {
+            return null
+        }
+        const served = new Set<string>()
+        for (const entry of data) {
+            const id = optionalString(asRecord(entry)?.id)
+            if (id) served.add(id)
+        }
+        return served.size > 0 ? served : null
+    } catch {
+        return null
+    } finally {
+        clearTimeout(timer)
+    }
+}
+
+/**
+ * Keep only catalog rows whose resolved model the endpoint serves. A gateway
+ * (newapi, litellm, …) keeps answering alias rows for families it never
+ * serves — `fable` still resolves to `claude-fable-5-1` — and launching one
+ * fails every turn. Rows with no known resolution are kept: an unknown is not
+ * a failure, and an older CLI reports none at all.
+ */
+export function filterClaudeCatalogToEndpoint(
+    catalog: readonly ClaudeModelSummary[],
+    served: ReadonlySet<string> | null | undefined
+): ClaudeModelSummary[] {
+    if (!served || served.size === 0) {
+        return [...catalog]
+    }
+    return catalog.filter((row) => {
+        if (row.value === 'default') {
+            return true
+        }
+        return row.resolvedModel === undefined || served.has(row.resolvedModel)
+    })
 }
 
 function runClaudeModelsProbe(executable: string): Promise<ListClaudeModelsResponse> {
@@ -227,6 +305,19 @@ export function _resetClaudeModelsCacheForTests(): void {
     inflight.clear()
 }
 
+/**
+ * Inject the endpoint catalog lookup. The default asks the configured gateway
+ * over HTTP; tests replace it so the probe never touches the network.
+ */
+export function _setEndpointModelLookupForTests(
+    lookup: ((env: NodeJS.ProcessEnv) => Promise<Set<string> | null>) | null
+): void {
+    endpointModelLookup = lookup ?? fetchEndpointServedModelIds
+}
+
+let endpointModelLookup: (env: NodeJS.ProcessEnv) => Promise<Set<string> | null> =
+    fetchEndpointServedModelIds
+
 /** Throws on failure; the RPC handler turns that into an error response. */
 export async function listClaudeModels(): Promise<ListClaudeModelsResponse> {
     // Keyed by executable: HAPI_CLAUDE_PATH can point a runner at a different
@@ -244,9 +335,19 @@ export async function listClaudeModels(): Promise<ListClaudeModelsResponse> {
     }
 
     const pending = runClaudeModelsProbe(executable)
-        .then((response) => {
-            cache.set(executable, { expiresAt: Date.now() + CACHE_TTL_MS, response })
-            return response
+        .then(async (response) => {
+            // The CLI answers with its alias rows whatever the endpoint serves;
+            // a gateway still lists `fable` while never serving it. Ask the
+            // endpoint itself (5s, best-effort) and drop rows it cannot launch.
+            const served = await endpointModelLookup(process.env)
+            const catalog = response.availableModels ?? []
+            const filtered = filterClaudeCatalogToEndpoint(catalog, served)
+            const endpointFiltered = (served?.size ?? 0) > 0
+            const answer: ListClaudeModelsResponse = endpointFiltered
+                ? { ...response, availableModels: filtered, endpointFiltered: true }
+                : response
+            cache.set(executable, { expiresAt: Date.now() + CACHE_TTL_MS, response: answer })
+            return answer
         })
         .catch((error) => {
             throw new Error(getErrorMessage(error, 'Failed to list Claude models'))

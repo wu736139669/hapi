@@ -1294,13 +1294,13 @@ function SessionChatInner(props: SessionChatProps) {
         getClaudeEffortLevelsForModel(props.session.model ?? null, claudeModelsState.availableModels)
             ?.map((level) => ({ value: level }))
     ), [props.session.model, claudeModelsState.availableModels])
-    // Hub-configured custom Claude models describe what the session's endpoint
-    // actually serves; the CLI catalog is Anthropic's own model list and would
-    // offer aliases the endpoint does not have (and repeat resolved ids).
-    // Prefer the custom list when present; otherwise keep the machine catalog.
-    const claudeComposerModelOptions = (claudeCustomModelOptions?.length ?? 0) > 0
-        ? claudeCustomModelOptions
-        : claudeModelOptions
+    // The machine's catalog is the CLI's own answer for this host, so it is the
+    // only list guaranteed to launch: the hand-kept custom list drifts as soon
+    // as the endpoint's model ids change. Use it whenever discovery returned
+    // rows; fall back to the custom list only when discovery is unavailable.
+    const claudeComposerModelOptions = (claudeModelOptions?.length ?? 0) > 0
+        ? claudeModelOptions
+        : claudeCustomModelOptions
     const piModelsState = usePiModels({
         api: props.api,
         sessionId: props.session.id,

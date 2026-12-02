@@ -1764,6 +1764,13 @@ export type ListPiModelsResponse = PiModelsResponse
 export type ClaudeModelSummary = {
     /** What `claude --model` accepts: an alias that follows the family (`opus`) or a full model id. */
     value: string
+    /**
+     * The model id this row actually starts. A custom endpoint resolves its
+     * aliases here (`opus` → `deepseek-flash-1017`), which is what lets HAPI
+     * check the row against the models the endpoint serves. Absent for a CLI
+     * that does not report it.
+     */
+    resolvedModel?: string
     displayName?: string
     /** Effort levels the model accepts: `[]` = no effort control, undefined = unknown. */
     effortLevels?: string[]
@@ -1772,6 +1779,14 @@ export type ClaudeModelSummary = {
 export type ClaudeModelsResponse = {
     success: boolean
     availableModels?: ClaudeModelSummary[]
+    /**
+     * True when `availableModels` was filtered against the models the
+     * configured gateway (`ANTHROPIC_BASE_URL`) actually serves. A model
+     * missing from a filtered catalog is definitely unlaunchable, so callers
+     * must not keep it as a "no longer listed" choice. Absent/false means the
+     * stock Anthropic login, where an unlisted id may still work.
+     */
+    endpointFiltered?: boolean
     error?: string
 }
 

@@ -5,6 +5,7 @@ import {
     DEFAULT_GEMINI_MODEL,
     GEMINI_MODEL_LABELS,
     GEMINI_MODEL_PRESETS,
+    claudeCatalogIncludesModel,
     getClaudeEffortLevelsForModel,
     getClaudeModelChoices,
     getClaudeModelLabel,
@@ -83,6 +84,36 @@ const SUBSCRIPTION_CATALOG: ClaudeModelSummary[] = [
     { value: 'claude-opus-4-7', displayName: 'Opus 4.7', effortLevels: FULL },
     { value: 'claude-sonnet-4-6', displayName: 'Sonnet 4.6', effortLevels: NO_XHIGH },
 ]
+
+describe('claudeCatalogIncludesModel', () => {
+    const catalog: ClaudeModelSummary[] = [
+        { value: 'default' },
+        { value: 'opus', resolvedModel: 'deepseek-flash-1017' },
+        { value: 'sonnet', resolvedModel: 'deepseek-flash-1017' },
+    ]
+
+    test('accepts a row the catalog lists and both default spellings', () => {
+        expect(claudeCatalogIncludesModel(catalog, 'opus')).toBe(true)
+        expect(claudeCatalogIncludesModel(catalog, ' sonnet ')).toBe(true)
+        expect(claudeCatalogIncludesModel(catalog, 'auto')).toBe(true)
+        expect(claudeCatalogIncludesModel(catalog, 'default')).toBe(true)
+        expect(claudeCatalogIncludesModel(catalog, '')).toBe(true)
+        expect(claudeCatalogIncludesModel(catalog, null)).toBe(true)
+    })
+
+    test('rejects a stale model id the endpoint no longer serves', () => {
+        expect(claudeCatalogIncludesModel(catalog, 'deepseek-v4.1-flash[1m]')).toBe(false)
+        // The resolved id is not launchable — only the alias row is.
+        expect(claudeCatalogIncludesModel(catalog, 'deepseek-flash-1017')).toBe(false)
+    })
+
+    test('treats an empty or missing catalog as unknown rather than rejecting', () => {
+        expect(claudeCatalogIncludesModel([], 'opus')).toBe(false)
+        expect(claudeCatalogIncludesModel(null, 'opus')).toBe(false)
+        // An all-default catalog offers no concrete model.
+        expect(claudeCatalogIncludesModel([{ value: 'default' }], 'opus')).toBe(false)
+    })
+})
 
 describe('getClaudeModelChoices', () => {
     test('lists the CLI picker rows with their display names, splitting each family\'s newest from the rest', () => {

@@ -123,6 +123,24 @@ export function getClaudeModelChoices(catalog: readonly ClaudeModelSummary[]): C
 }
 
 /**
+ * Whether the CLI's own catalog offers `model`, so a remembered selection can
+ * be rejected instead of launched against an endpoint that no longer serves
+ * it. `auto`/`default`/blank mean the CLI default, which the catalog always
+ * offers. A custom endpoint reports aliases (`opus`) resolving to its real
+ * model ids; only the alias is launchable, so only `value` is compared.
+ */
+export function claudeCatalogIncludesModel(
+    catalog: readonly ClaudeModelSummary[] | null | undefined,
+    model: string | null | undefined
+): boolean {
+    const normalized = model?.trim()
+    if (!normalized || normalized === 'auto' || normalized === 'default') {
+        return true
+    }
+    return (catalog ?? []).some((row) => row.value !== 'default' && row.value === normalized)
+}
+
+/**
  * Effort levels the CLI offers for `model` (`null` = the session default).
  * Undefined when the catalog is missing or does not list the model.
  */

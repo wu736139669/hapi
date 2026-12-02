@@ -298,6 +298,22 @@ struct CatalogTests {
         #expect(options[4].group == "Other models")
     }
 
+    @Test func claudeCatalogIncludesModelMatchesOnlyLaunchableValues() {
+        let catalog = [
+            ClaudeModelSummary(value: "default"),
+            ClaudeModelSummary(value: "opus", resolvedModel: "deepseek-flash-1017"),
+            ClaudeModelSummary(value: "sonnet", resolvedModel: "deepseek-flash-1017"),
+        ]
+        #expect(NewSessionCatalogs.claudeCatalogIncludesModel(catalog, model: "opus"))
+        #expect(NewSessionCatalogs.claudeCatalogIncludesModel(catalog, model: " sonnet "))
+        #expect(NewSessionCatalogs.claudeCatalogIncludesModel(catalog, model: "auto"))
+        #expect(NewSessionCatalogs.claudeCatalogIncludesModel(catalog, model: nil))
+        // The stale id and the resolved id are not launchable rows.
+        #expect(!NewSessionCatalogs.claudeCatalogIncludesModel(catalog, model: "deepseek-v4.1-flash[1m]"))
+        #expect(!NewSessionCatalogs.claudeCatalogIncludesModel(catalog, model: "deepseek-flash-1017"))
+        #expect(!NewSessionCatalogs.claudeCatalogIncludesModel([], model: "opus"))
+    }
+
     @Test func claudeEffortOptionsUseTheSelectedModelLevels() {
         let catalog = [
             ClaudeModelSummary(value: "default", effortLevels: ["low", "medium"]),

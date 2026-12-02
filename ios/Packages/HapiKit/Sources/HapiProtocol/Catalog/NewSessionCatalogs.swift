@@ -82,6 +82,21 @@ public enum NewSessionCatalogs {
         return options
     }
 
+    /// Whether the CLI's own catalog offers `model`. `auto`/`default`/blank
+    /// mean the CLI default, which is always offered. A custom endpoint
+    /// reports aliases (`opus`) resolving to its real model ids; only the
+    /// alias is launchable, so only `value` is compared.
+    public static func claudeCatalogIncludesModel(
+        _ catalog: [ClaudeModelSummary],
+        model: String?
+    ) -> Bool {
+        let normalized = (model ?? "").trimmingCharacters(in: .whitespaces)
+        if normalized.isEmpty || normalized == "auto" || normalized == "default" {
+            return true
+        }
+        return catalog.contains { $0.value != "default" && $0.value == normalized }
+    }
+
     /// Custom model names configured for a non-Anthropic Claude endpoint.
     /// They replace the built-in aliases because those aliases would name
     /// models the configured endpoint does not serve.

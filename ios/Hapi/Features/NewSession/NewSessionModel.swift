@@ -47,7 +47,9 @@ enum CodexModelsState: Equatable {
 enum ClaudeModelsState: Equatable {
     case hidden
     case loading
-    case loaded([ClaudeModelSummary])
+    /// `endpointFiltered` = the catalog was filtered against the gateway's
+    /// real model ids, so a missing model is definitely unlaunchable.
+    case loaded([ClaudeModelSummary], endpointFiltered: Bool)
     case failed(String)
 }
 
@@ -226,7 +228,7 @@ final class NewSessionModel {
     @ObservationIgnored private var codexFetchedForMachine: String?
     @ObservationIgnored private var claudeModelsTask: Task<Void, Never>?
     @ObservationIgnored private var claudeFetchedForMachine: String?
-    @ObservationIgnored private var claudeModelsCache: [String: [ClaudeModelSummary]] = [:]
+    @ObservationIgnored private var claudeModelsCache: [String: (models: [ClaudeModelSummary], endpointFiltered: Bool)] = [:]
     @ObservationIgnored private var customClaudeModelsTask: Task<Void, Never>?
     @ObservationIgnored private var customClaudeModelsLoaded = false
     @ObservationIgnored private var agentModelsTask: Task<Void, Never>?
@@ -428,18 +430,26 @@ final class NewSessionModel {
     var modelOptions: [NewSessionOption]? {
         switch (form.agent, codexModels) {
         case (.claude, _):
+            // The machine's catalog is the CLI's own answer for this host, so
+            // it is the only list guaranteed to launch. The hub's hand-kept
+            // custom list drifts as soon as the endpoint's model ids change,
+            // so it only stands in when discovery is unavailable.
+            if case .loaded(let models, _) = claudeModels, !models.isEmpty {
+                return NewSessionCatalogs.claudeLaunchModelOptions(
+                    catalog: models,
+                    selectedModel: form.model,
+                    notListedSuffix: String(localized: "not listed"),
+                    otherModelsLabel: String(localized: "Other models")
+                )
+            }
             if !customClaudeModels.isEmpty {
                 return NewSessionCatalogs.claudeCustomModelOptions(
                     customClaudeModels,
                     selectedModel: form.model
                 )
             }
-            let catalog: [ClaudeModelSummary]? = {
-                if case .loaded(let models) = claudeModels { return models }
-                return nil
-            }()
             return NewSessionCatalogs.claudeLaunchModelOptions(
-                catalog: catalog,
+                catalog: nil,
                 selectedModel: form.model,
                 notListedSuffix: String(localized: "not listed"),
                 otherModelsLabel: String(localized: "Other models")
@@ -493,7 +503,7 @@ final class NewSessionModel {
         switch form.agent {
         case .claude:
             let catalog: [ClaudeModelSummary]? = {
-                if case .loaded(let models) = claudeModels { return models }
+                if case .loaded(let models, _) = claudeModels { return models }
                 return nil
             }()
             return NewSessionCatalogs.claudeEffortOptions(
@@ -1127,7 +1137,7 @@ final class NewSessionModel {
         }
         if !force, let cached = claudeModelsCache[machineId] {
             claudeFetchedForMachine = machineId
-            claudeModels = .loaded(cached)
+            claudeModels = .loaded(cached.models, endpointFiltered: cached.endpointFiltered)
             form = reconcileClaudeEffort(form)
             persistDraft()
             return
@@ -1144,7 +1154,7 @@ final class NewSessionModel {
             do {
                 let response = try await self.session.api.machineClaudeModels(machineId: machineId)
                 state = response.success
-                    ? .loaded(response.availableModels ?? [])
+                    ? .loaded(response.availableModels ?? [], endpointFiltered: response.endpointFiltered == true)
                     : .failed(response.error ?? String(localized: "Failed to load Claude models"))
             } catch is CancellationError {
                 return
@@ -1159,16 +1169,32 @@ final class NewSessionModel {
                   self.form.agent == .claude
             else { return }
             self.claudeModels = state
-            if case .loaded(let models) = state {
-                self.claudeModelsCache[machineId] = models
-                self.form = self.reconcileClaudeEffort(self.form)
+            if case .loaded(let models, let endpointFiltered) = state {
+                self.claudeModelsCache[machineId] = (models, endpointFiltered)
+                self.form = self.reconcileClaudeSelection(self.form)
                 self.persistDraft()
             }
         }
     }
 
+    /// Drops a remembered Claude model the live catalog no longer offers.
+    /// The endpoint was renamed or moved; launching the stale id fails every
+    /// turn. `auto` (the CLI default) is always offered.
+    private func reconcileClaudeSelection(_ current: NewSessionForm) -> NewSessionForm {
+        // Only a gateway-filtered catalog proves a model unlaunchable; on a
+        // stock Anthropic login an unlisted id may still work (web parity).
+        guard case .loaded(let models, endpointFiltered: true) = claudeModels,
+              !models.isEmpty else { return current }
+        var next = current
+        if !NewSessionCatalogs.claudeCatalogIncludesModel(models, model: current.model) {
+            next.model = "auto"
+        }
+        next = reconcileClaudeEffort(next)
+        return next
+    }
+
     private func reconcileClaudeEffort(_ current: NewSessionForm) -> NewSessionForm {
-        guard case .loaded(let models) = claudeModels else { return current }
+        guard case .loaded(let models, _) = claudeModels else { return current }
         guard let options = NewSessionCatalogs.claudeEffortOptions(
             catalog: models,
             model: current.model,

@@ -16,6 +16,8 @@ export function useClaudeModels(args: {
     enabled?: boolean
 }): {
     availableModels: ClaudeModelSummary[]
+    /** True when the catalog was filtered against the gateway's real model ids. */
+    endpointFiltered: boolean
 } {
     const { api, machineId } = args
     const enabled = Boolean(args.enabled && api && machineId)
@@ -45,5 +47,6 @@ export function useClaudeModels(args: {
         // Gated on `enabled` too: the query key is per machine, so a catalog
         // cached by a Claude session would otherwise reach other agents' sessions.
         availableModels: enabled ? (query.data?.availableModels ?? NO_MODELS) : NO_MODELS,
+        endpointFiltered: enabled ? query.data?.endpointFiltered === true : false
     }
 }

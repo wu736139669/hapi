@@ -2,7 +2,7 @@ import { useCallback, useDeferredValue, useEffect, useMemo, useRef, useState, ty
 import { useQuery } from '@tanstack/react-query'
 import type { ApiClient } from '@/api/client'
 import type { ClaudeLocalSessionSummary, CodexDuplicateSessionGroup, CodexLocalSessionSummary, DshLocalSessionSummary, Machine, OpencodeLocalSessionSummary, PiLocalSessionSummary } from '@/types/api'
-import { CREATABLE_AGENT_FLAVORS, resolveHapiYoloPermissionMode, getAgyModelChoices, splitAgyModelSelection, getClaudeEffortLevelsForModel, resolveClaudeEffortForModel } from '@hapi/protocol'
+import { CREATABLE_AGENT_FLAVORS, resolveHapiYoloPermissionMode, getAgyModelChoices, splitAgyModelSelection, claudeCatalogIncludesModel, getClaudeEffortLevelsForModel, resolveClaudeEffortForModel } from '@hapi/protocol'
 import type { AgentAvailabilityEntry, CodexCollaborationMode, GrokPermissionMode, PermissionMode, CopilotAgentMode } from '@hapi/protocol'
 import { codexModelAdvertisesFastTier } from '@/components/AssistantChat/codexFastMode'
 import { usePlatform } from '@/hooks/usePlatform'
@@ -1018,9 +1018,15 @@ export function NewSession(props: {
         if (agent !== 'claude') {
             return undefined
         }
-        // Local fork: when custom Claude models are configured (e.g. a custom
-        // ANTHROPIC_BASE_URL endpoint), offer exactly those. The built-in alias
-        // presets would be noise the configured endpoint does not serve.
+        // The machine's catalog is the CLI's own answer for this host (it
+        // resolves the endpoint's ANTHROPIC_MODEL aliases), so it is the only
+        // list guaranteed to launch. `customClaudeModels` is a hand-kept list
+        // that drifts the moment the endpoint's model ids change, so it only
+        // fills in when discovery is unavailable; the machine catalog wins
+        // whenever it has rows.
+        if (claudeModelsState.availableModels.length > 0) {
+            return getClaudeLaunchModelOptions(claudeModelsState.availableModels, model, t('newSession.claudeModel.notListed'), t('misc.otherModels'))
+        }
         if (claudeCustomModels.length > 0) {
             const options: Array<{ value: string; label: string; group?: string }> =
                 claudeCustomModels.map((modelName) => ({ value: modelName, label: modelName }))
@@ -1029,7 +1035,6 @@ export function NewSession(props: {
             }
             return options
         }
-        // Otherwise use the machine's discovered Claude catalog.
         return getClaudeLaunchModelOptions(claudeModelsState.availableModels, model, t('newSession.claudeModel.notListed'), t('misc.otherModels'))
     }, [agent, claudeCustomModels, claudeModelsState.availableModels, model, t])
     const claudeEffortOptions = useMemo(() => {
@@ -1271,12 +1276,23 @@ export function NewSession(props: {
             : savedLaunch?.model !== undefined
                 ? preferred.model
                 : (hubModel || preferred.model)
-        // With custom Claude models configured there is no "auto": fall back to
-        // the first configured model instead of a default the picker cannot show.
+        // A remembered Claude model that the machine's live catalog no longer
+        // offers is dropped for Default when the catalog was filtered against
+        // the gateway's real model ids — there the stale id is definitely
+        // unlaunchable. On a stock Anthropic login (`endpointFiltered` absent)
+        // an unlisted id may still work, so it stays selectable.
+        const claudeModelUnavailable = agent === 'claude'
+            && claudeModelsState.endpointFiltered === true
+            && claudeModelsState.availableModels.length > 0
+            && !claudeCatalogIncludesModel(claudeModelsState.availableModels, nextModel)
+        // With only the hand-kept custom list (no discovery) there is no "auto":
+        // fall back to the first configured model instead of a default the
+        // picker cannot show.
         const fallbackCustomModel = agent === 'claude' && nextModel === 'auto'
+            && claudeModelsState.availableModels.length === 0
             ? claudePreferredModelValues?.[0]
             : undefined
-        setModel(fallbackCustomModel ?? nextModel)
+        setModel(claudeModelUnavailable ? 'auto' : (fallbackCustomModel ?? nextModel))
         setCursorSelectedBase(
             preferred.cursorSelectedBase !== 'auto'
                 ? preferred.cursorSelectedBase
@@ -1332,7 +1348,7 @@ export function NewSession(props: {
         setDshSelectedModel(
             agent === 'dsh' && nextModel !== 'auto' ? nextModel : null
         )
-    }, [agent, claudePreferredModelValues, legacyYoloBridge, machineId, preferredModelCatalogReady, usesSharedPermissionMode])
+    }, [agent, claudeModelsState.availableModels, claudeModelsState.endpointFiltered, claudePreferredModelValues, legacyYoloBridge, machineId, preferredModelCatalogReady, usesSharedPermissionMode])
 
     useEffect(() => {
         if (

@@ -504,11 +504,21 @@ public struct ClaudeCustomModelsResponse: Codable, Equatable, Sendable {
 /// effort control, while `nil` means the CLI did not report support.
 public struct ClaudeModelSummary: Codable, Equatable, Sendable {
     public var value: String
+    /// The model id this row actually starts. A custom endpoint resolves its
+    /// aliases here (`opus` → `deepseek-flash-1017`). Absent for a CLI that
+    /// does not report it.
+    public var resolvedModel: String?
     public var displayName: String?
     public var effortLevels: [String]?
 
-    public init(value: String, displayName: String? = nil, effortLevels: [String]? = nil) {
+    public init(
+        value: String,
+        resolvedModel: String? = nil,
+        displayName: String? = nil,
+        effortLevels: [String]? = nil
+    ) {
         self.value = value
+        self.resolvedModel = resolvedModel
         self.displayName = displayName
         self.effortLevels = effortLevels
     }
@@ -519,15 +529,21 @@ public struct ClaudeModelSummary: Codable, Equatable, Sendable {
 public struct ClaudeModelsResponse: Codable, Equatable, Sendable {
     public var success: Bool
     public var availableModels: [ClaudeModelSummary]?
+    /// True when the catalog was filtered against the models the configured
+    /// gateway actually serves, so a model missing from it is definitely
+    /// unlaunchable. Absent/false means the stock Anthropic login.
+    public var endpointFiltered: Bool?
     public var error: String?
 
     public init(
         success: Bool,
         availableModels: [ClaudeModelSummary]? = nil,
+        endpointFiltered: Bool? = nil,
         error: String? = nil
     ) {
         self.success = success
         self.availableModels = availableModels
+        self.endpointFiltered = endpointFiltered
         self.error = error
     }
 }
