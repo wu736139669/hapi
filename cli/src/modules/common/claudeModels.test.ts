@@ -356,15 +356,26 @@ describe('filterClaudeCatalogToEndpoint', () => {
         { value: 'legacy' },
     ]
 
-    it('drops aliases whose resolved model the endpoint does not serve', () => {
+    it('drops aliases the endpoint does not serve and merges those it serves twice', () => {
         expect(filterClaudeCatalogToEndpoint(catalog, new Set(['deepseek-flash-1017'])))
             .toEqual([
                 { value: 'default' },
+                // opus and sonnet both launch deepseek-flash-1017: keep the
+                // first, so the picker does not repeat the same name.
                 { value: 'opus', resolvedModel: 'deepseek-flash-1017' },
-                { value: 'sonnet', resolvedModel: 'deepseek-flash-1017' },
-                // No resolution reported: unknown is not a failure.
+                // No resolution reported: unknown is not a failure, never merged.
                 { value: 'legacy' },
             ])
+    })
+
+    it('keeps rows that resolve to different models', () => {
+        expect(filterClaudeCatalogToEndpoint([
+            { value: 'opus', resolvedModel: 'deepseek-flash-1017' },
+            { value: 'fable', resolvedModel: 'claude-fable-5-1' },
+        ], new Set(['deepseek-flash-1017', 'claude-fable-5-1']))).toEqual([
+            { value: 'opus', resolvedModel: 'deepseek-flash-1017' },
+            { value: 'fable', resolvedModel: 'claude-fable-5-1' },
+        ])
     })
 
     it('does not filter when the endpoint catalog is unknown', () => {
@@ -388,6 +399,19 @@ describe('endpoint catalog after the CLI probe', () => {
                 { value: 'opus', resolvedModel: 'deepseek-flash-1017', displayName: 'deepseek-flash-1017' },
             ],
         })
+    })
+
+    it('collapses the same served model reported under several family aliases', async () => {
+        _setEndpointModelLookupForTests(async () => new Set(['deepseek-flash-1017']))
+        const pending = listClaudeModels()
+        lastChild().respond([
+            { value: 'opus', resolvedModel: 'deepseek-flash-1017', displayName: 'deepseek-flash-1017' },
+            { value: 'sonnet', resolvedModel: 'deepseek-flash-1017', displayName: 'deepseek-flash-1017' },
+            { value: 'haiku', resolvedModel: 'deepseek-flash-1017', displayName: 'deepseek-flash-1017' },
+        ])
+
+        const response = await pending
+        expect(response.availableModels?.map((row) => row.value)).toEqual(['opus'])
     })
 
     it('keeps the whole catalog when the gateway cannot be asked', async () => {

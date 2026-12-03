@@ -196,6 +196,13 @@ export async function fetchEndpointServedModelIds(
  * serves — `fable` still resolves to `claude-fable-5-1` — and launching one
  * fails every turn. Rows with no known resolution are kept: an unknown is not
  * a failure, and an older CLI reports none at all.
+ *
+ * A gateway maps every family alias it serves onto the same underlying model
+ * (`opus`/`sonnet`/`haiku` → `deepseek-flash-1017`). Kept as-is the picker
+ * shows the same name three times, so resolved duplicates collapse onto the
+ * first row that launches it — the family order the CLI reports decides which
+ * alias survives. Unresolved rows are never merged: two unknown models may be
+ * different, and dropping one would hide a real choice.
  */
 export function filterClaudeCatalogToEndpoint(
     catalog: readonly ClaudeModelSummary[],
@@ -204,12 +211,27 @@ export function filterClaudeCatalogToEndpoint(
     if (!served || served.size === 0) {
         return [...catalog]
     }
-    return catalog.filter((row) => {
+    const seenResolved = new Set<string>()
+    const result: ClaudeModelSummary[] = []
+    for (const row of catalog) {
         if (row.value === 'default') {
-            return true
+            result.push(row)
+            continue
         }
-        return row.resolvedModel === undefined || served.has(row.resolvedModel)
-    })
+        if (row.resolvedModel === undefined) {
+            result.push(row)
+            continue
+        }
+        if (!served.has(row.resolvedModel)) {
+            continue
+        }
+        if (seenResolved.has(row.resolvedModel)) {
+            continue
+        }
+        seenResolved.add(row.resolvedModel)
+        result.push(row)
+    }
+    return result
 }
 
 function runClaudeModelsProbe(executable: string): Promise<ListClaudeModelsResponse> {
