@@ -11,6 +11,7 @@ import {
 } from '@/runner/controlClient'
 import { getLatestRunnerLog } from '@/ui/logger'
 import { spawnHappyCLI } from '@/utils/spawnHappyCLI'
+import { runnerChildEnv } from '@/utils/runnerEnv'
 import { runDoctorCommand } from '@/ui/doctor'
 import { initializeToken } from '@/ui/tokenInit'
 import type { CommandDefinition } from './types'
@@ -147,7 +148,9 @@ export const runnerCommand: CommandDefinition = {
             const child = spawnHappyCLI(childArgs, {
                 detached: true,
                 stdio: 'ignore',
-                env: process.env
+                // runner.env.local overrides the login shell's provider env so a
+                // terminal `hapi runner start` matches the launchd launcher.
+                env: runnerChildEnv()
             })
             child.unref()
 

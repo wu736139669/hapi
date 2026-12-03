@@ -46,6 +46,12 @@ vi.mock('@/utils/spawnHappyCLI', () => ({
     spawnHappyCLI: spawnHappyCLIMock
 }))
 
+// Never read the developer's real ~/.hapi/runner.env.local from a unit test;
+// the loader has its own tests. Identity keeps the assertion below literal.
+vi.mock('@/utils/runnerEnv', () => ({
+    runnerChildEnv: (base: NodeJS.ProcessEnv = process.env) => base
+}))
+
 vi.mock('@/runner/run', () => ({
     startRunner: startRunnerMock
 }))
