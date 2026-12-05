@@ -223,6 +223,20 @@ struct EndpointRequestTests {
         #expect(account.buckets.first?.group == nil)
     }
 
+    @Test func restartMachineRunnerPostsToTheMachine() async throws {
+        let harness = try makeHarness(jwt: freshJWT())
+        await harness.performer.enqueue(json: "{\"message\":\"Runner restart requested\"}")
+
+        let response = try await harness.client.restartMachineRunner(id: "m 1")
+        let request = await harness.performer.requests.first
+        #expect(
+            request?.url?.absoluteString
+                == "\(testHubURLString)/api/machines/m%201/restart-runner"
+        )
+        #expect(request?.httpMethod == "POST")
+        #expect(response.message == "Runner restart requested")
+    }
+
     @Test func sessionShareCreateReadAndRevoke() async throws {
         let harness = try makeHarness(jwt: freshJWT())
         await harness.performer.enqueue(
@@ -258,6 +272,22 @@ struct EndpointRequestTests {
                 == "\(testHubURLString)/api/session-shares/sh%201"
         )
         #expect(deleteRequest?.httpMethod == "DELETE")
+    }
+
+    @Test func sessionSharesListReturnsEveryActiveShare() async throws {
+        let harness = try makeHarness(jwt: freshJWT())
+        await harness.performer.enqueue(
+            json: "{\"shares\":[{\"share\":{\"id\":\"sh 1\",\"sessionId\":\"s-1\","
+                + "\"shareToken\":\"tok\",\"createdAt\":1,\"updatedAt\":2},"
+                + "\"session\":{\"id\":\"s-1\"}},"
+                + "{\"share\":{\"id\":\"sh-2\",\"sessionId\":\"s-2\","
+                + "\"shareToken\":\"tok2\",\"createdAt\":3,\"updatedAt\":4},\"session\":null}]}"
+        )
+        let shares = try await harness.client.sessionShares()
+        let request = await harness.performer.requests.last
+        #expect(request?.url?.absoluteString == "\(testHubURLString)/api/session-shares")
+        #expect(request?.httpMethod == "GET")
+        #expect(shares.map(\.sessionId) == ["s-1", "s-2"])
     }
 
     @Test func sessionContentSearchPostsScopedQuery() async throws {

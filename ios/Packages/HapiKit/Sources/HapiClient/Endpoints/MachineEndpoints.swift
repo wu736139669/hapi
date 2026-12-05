@@ -22,6 +22,13 @@ extension APIClient {
         )
     }
 
+    /// `POST /api/machines/:id/restart-runner` — supervised hosts only. The
+    /// hub asks the running runner to stop; the supervisor brings it back
+    /// with the newly installed CLI.
+    public func restartMachineRunner(id: String) async throws -> MachineRestartResponse {
+        try await request(.post, "/api/machines/\(encodePathComponent(id))/restart-runner")
+    }
+
     /// `POST /api/machines/:id/spawn`. The response is discriminated on
     /// `type`, not HTTP status — a failed spawn is still HTTP 200 with
     /// `.error`.

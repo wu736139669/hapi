@@ -178,6 +178,15 @@ public struct Machine: Codable, Equatable, Sendable {
     }
 }
 
+/// Body of `POST /api/machines/:id/restart-runner`.
+public struct MachineRestartResponse: Codable, Equatable, Sendable {
+    public var message: String
+
+    public init(message: String) {
+        self.message = message
+    }
+}
+
 /// A flat `machine-updated` patch.
 ///
 /// Mirrors `MachinePatchSchema` (`shared/src/schemas.ts:509-513`), zod

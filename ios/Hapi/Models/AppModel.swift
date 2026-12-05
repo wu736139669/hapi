@@ -3,6 +3,7 @@ import HapiClient
 import HapiProtocol
 import Observation
 import SwiftUI
+import UserNotifications
 
 /// A pairing that awaits user confirmation — from a deep link. Drives the
 /// confirm sheet.
@@ -59,6 +60,7 @@ final class AppModel {
     // `let` storage is inert under @Observable (no annotation needed).
     let registry: HubRegistry
     let liveActivityPrefs: LiveActivityPrefs
+    let appBadgePrefs: AppBadgePrefs
     let liveActivity: any LiveActivityControlling
     let widgetSnapshots: any WidgetSnapshotControlling
     private let credentialStore: any CredentialStoring
@@ -83,6 +85,7 @@ final class AppModel {
         )
         let liveActivityPrefs = LiveActivityPrefs()
         self.liveActivityPrefs = liveActivityPrefs
+        self.appBadgePrefs = AppBadgePrefs()
         self.liveActivity = LiveActivityControllerFactory.make(prefs: liveActivityPrefs)
         self.widgetSnapshots = WidgetSnapshotControllerFactory.make()
         WidgetRefreshBridge.shared.install { [weak self] in
@@ -126,6 +129,7 @@ final class AppModel {
         }
         widgetSnapshots.clear()
         state = .unpaired
+        updateAppBadge()
     }
 
     // MARK: - Pairing
@@ -188,6 +192,7 @@ final class AppModel {
             widgetSnapshots.clear()
             session?.shutdown()
             session = nil
+            updateAppBadge()
         }
         // Best-effort push unregister, ordered before the credential wipe
         // below (the coordinator snapshots the record synchronously, so the
@@ -283,6 +288,7 @@ final class AppModel {
             } else {
                 widgetSnapshots.clear()
             }
+            updateAppBadge()
             // Re-registers every hub when the APNs token arrives — the
             // cheap-upsert healing pass (Android registrar `start()`).
             PushCoordinator.shared.appDidBecomeActive(isPaired: state != .unpaired)
@@ -304,6 +310,25 @@ final class AppModel {
         liveActivity.setEnabled(enabled)
     }
 
+    /// Settings toggle; turning it off clears the icon immediately.
+    func setAppIconBadgeEnabled(_ enabled: Bool) {
+        appBadgePrefs.setEnabled(enabled)
+        updateAppBadge()
+    }
+
+    /// Unread sessions across the active hub, matching the widget's read
+    /// watermark. Other paired hubs are dormant until switched to, so their
+    /// unread rows are not in memory here.
+    private func updateAppBadge() {
+        let count: Int
+        if appBadgePrefs.enabled, let session {
+            count = Self.unreadSessionIds(for: session).count
+        } else {
+            count = 0
+        }
+        UNUserNotificationCenter.current().setBadgeCount(count) { _ in }
+    }
+
     /// Background/silent-push refresh for the Home Screen widget. Fetches the
     /// active hub's list, rewrites the App Group snapshot, and waits for the
     /// write before the background task completes.
@@ -321,12 +346,14 @@ final class AppModel {
         do {
             try await session.sessionStore.refresh()
             widgetSnapshots.update(session.sessionStore.sessions, unreadSessionIds: Self.unreadSessionIds(for: session), hubUrl: session.hubUrl)
+            updateAppBadge()
             await widgetSnapshots.flushAndWait()
             return true
         } catch {
             // The cached snapshot is still better than an empty widget; the
             // next app/silent wake retries.
             widgetSnapshots.update(session.sessionStore.sessions, unreadSessionIds: Self.unreadSessionIds(for: session), hubUrl: session.hubUrl)
+            updateAppBadge()
             await widgetSnapshots.flushAndWait()
             return false
         }
@@ -345,6 +372,7 @@ final class AppModel {
         let previousStore = session?.lastSeenStore
         session?.shutdown()
         session = nil
+        updateAppBadge()
         let token = UUID()
         activationToken = token
         if previousStore?.isPersisting == true || activationTask != nil {
@@ -381,6 +409,7 @@ final class AppModel {
             // Unreachable for registry-normalized origins; fail closed.
             widgetSnapshots.clear()
             state = .unpaired
+            updateAppBadge()
             return
         }
         newSession.onTerminalAuthFailure = { [weak self] in
@@ -393,6 +422,7 @@ final class AppModel {
                 unreadSessionIds: Self.unreadSessionIds(for: newSession),
                 hubUrl: newSession.hubUrl
             )
+            self.updateAppBadge()
         }
         newSession.sessionStore.onSessionsChanged = { [weak self, weak newSession] sessions in
             // A refresh that lands after a hub switch must not repopulate the
@@ -400,12 +430,14 @@ final class AppModel {
             guard let self, let newSession, self.session === newSession else { return }
             self.liveActivity.sessionsChanged(sessions)
             self.widgetSnapshots.update(sessions, unreadSessionIds: Self.unreadSessionIds(for: newSession), hubUrl: newSession.hubUrl)
+            self.updateAppBadge()
         }
         session = newSession
         state = .paired(activeHub: hub)
         hubs = registry.hubs
         liveActivity.attach(to: newSession)
         widgetSnapshots.update(newSession.sessionStore.sessions, unreadSessionIds: Self.unreadSessionIds(for: newSession), hubUrl: newSession.hubUrl)
+        updateAppBadge()
         if isForeground {
             newSession.enterForeground()
         }
@@ -419,6 +451,7 @@ final class AppModel {
         liveActivity.detach()
         widgetSnapshots.clear()
         session = nil // the session shut itself down before calling back
+        updateAppBadge()
         authFailureNotice = hub
         // No JWT left to authenticate a push unregister; just drop the hub
         // from the status row (the hub prunes dead tokens itself).

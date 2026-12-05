@@ -48,7 +48,6 @@ public enum AppLanguage: String, CaseIterable, Sendable {
     case english = "en"
     case simplifiedChinese = "zh-Hans"
     case russian = "ru"
-    case japanese = "ja"
 
     /// Unknown/corrupt/absent stored values degrade to ``system``.
     public init(storageKey: String?) {
@@ -66,7 +65,6 @@ public enum AppLanguage: String, CaseIterable, Sendable {
         case .english: return "English"
         case .simplifiedChinese: return "简体中文"
         case .russian: return "Русский"
-        case .japanese: return "日本語"
         }
     }
 }
@@ -111,5 +109,26 @@ public final class LanguagePrefs {
     public func setLanguage(_ language: AppLanguage) {
         self.language = language
         defaults.set(language.storageKey, forKey: Self.languageKey)
+    }
+}
+
+/// App icon badge preference (web `useAppBadgePreference` twin). Defaults to
+/// on; the system permission still decides whether the badge is painted.
+@MainActor @Observable
+public final class AppBadgePrefs {
+    public static let enabledKey = "settings.appIconBadge"
+
+    public private(set) var enabled: Bool
+
+    private let defaults: UserDefaults
+
+    public init(defaults: UserDefaults = .standard) {
+        self.defaults = defaults
+        self.enabled = defaults.object(forKey: Self.enabledKey) as? Bool ?? true
+    }
+
+    public func setEnabled(_ enabled: Bool) {
+        self.enabled = enabled
+        defaults.set(enabled, forKey: Self.enabledKey)
     }
 }

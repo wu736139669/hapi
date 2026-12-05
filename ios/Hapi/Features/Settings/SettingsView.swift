@@ -62,9 +62,9 @@ final class SettingsModel {
 }
 
 /// Settings home (A-M4e), presented as a sheet off the home toolbar: Hubs
-/// (switch / add / sign out), Appearance (theme mode), Language (persist-only
-/// until M5), the owner-only Usage/Storage entries, and About (app/protocol
-/// versions + hub health).
+/// (switch / add / sign out), Machines (health / runner restart), Appearance
+/// (theme mode), Language (persist-only until M5), the owner-only
+/// Usage/Storage entries, and About (app/protocol versions + hub health).
 struct SettingsView: View {
     @State private var model: SettingsModel
     @State private var languagePrefs: LanguagePrefs
@@ -87,6 +87,7 @@ struct SettingsView: View {
         NavigationStack {
             List {
                 hubsSection
+                machinesSection
                 appearanceSection
                 languageSection
                 notificationsSection
@@ -153,6 +154,20 @@ struct SettingsView: View {
                 dismiss()
                 appModel.showAddHub = true
             }
+        }
+    }
+
+    private var machinesSection: some View {
+        Section {
+            NavigationLink {
+                MachinesView(session: session)
+            } label: {
+                detailRow(
+                    title: "Machines & runners",
+                    detail: "Health, version and runner restart"
+                )
+            }
+            .accessibilityIdentifier("settings.machines")
         }
     }
 
@@ -260,8 +275,6 @@ struct SettingsView: View {
                     UserDefaults.standard.set(["zh-Hans"], forKey: "AppleLanguages")
                 case .russian:
                     UserDefaults.standard.set(["ru"], forKey: "AppleLanguages")
-                case .japanese:
-                    UserDefaults.standard.set(["ja"], forKey: "AppleLanguages")
                 }
             }
         )
@@ -300,6 +313,13 @@ struct SettingsView: View {
                     set: { appModel.setLiveActivitiesEnabled($0) }
                 )
             )
+            Toggle(
+                "App icon badge",
+                isOn: Binding(
+                    get: { appModel.appBadgePrefs.enabled },
+                    set: { appModel.setAppIconBadgeEnabled($0) }
+                )
+            )
         } header: {
             Text("Notifications")
         } footer: {
@@ -310,6 +330,7 @@ struct SettingsView: View {
                     Text("Pushes are end-to-end encrypted; only this device can read them.")
                 }
                 Text("Live Activities show running sessions on the Lock Screen; their content is end-to-end encrypted too.")
+                Text("The app icon badge shows the number of unread sessions on the active hub.")
             }
         }
     }
