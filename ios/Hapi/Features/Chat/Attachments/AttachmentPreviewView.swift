@@ -2,6 +2,7 @@ import CoreGraphics
 import HapiClient
 import HapiProtocol
 import SwiftUI
+import UIKit
 
 /// One user-bubble attachment: image mimes with a decodable `previewUrl`
 /// data URL render a thumbnail (web `MessageAttachments` split); everything
@@ -18,36 +19,50 @@ struct AttachmentPreviewView: View {
         /// Decode still running — render a sized neutral placeholder.
         case loading
 
-        case ready(Image)
+        case ready(UIImage)
 
         /// Not a data URL / undecodable — fall back to the filename chip.
         case unavailable
     }
 
     @State private var phase: Phase = .loading
+    @State private var imageOpen = false
 
     var body: some View {
-        if !attachment.mimeType.hasPrefix("image/") || attachment.previewUrl == nil {
-            AttachmentChipView(attachment: attachment)
-        } else {
-            switch phase {
-            case .ready(let image):
-                image
-                    .resizable()
-                    .scaledToFit()
-                    .frame(maxHeight: 180)
-                    .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-            case .loading:
-                // Sized placeholder while decoding keeps the bubble from
-                // jumping.
-                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                    .fill(.background.opacity(0.4))
-                    .frame(width: 120, height: 90)
-                    .task(id: attachment.previewUrl) {
-                        await decode()
-                    }
-            case .unavailable:
+        Group {
+            if !attachment.mimeType.hasPrefix("image/") || attachment.previewUrl == nil {
                 AttachmentChipView(attachment: attachment)
+            } else {
+                switch phase {
+                case .ready(let image):
+                    Button {
+                        imageOpen = true
+                    } label: {
+                        Image(uiImage: image)
+                            .resizable()
+                            .scaledToFit()
+                            .frame(maxHeight: 180)
+                            .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(Text(verbatim: attachment.filename))
+                case .loading:
+                    // Sized placeholder while decoding keeps the bubble from
+                    // jumping.
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .fill(.background.opacity(0.4))
+                        .frame(width: 120, height: 90)
+                        .task(id: attachment.previewUrl) {
+                            await decode()
+                        }
+                case .unavailable:
+                    AttachmentChipView(attachment: attachment)
+                }
+            }
+        }
+        .fullScreenCover(isPresented: $imageOpen) {
+            if case .ready(let image) = phase {
+                ZoomableImageViewer(image: image, title: attachment.filename)
             }
         }
     }
@@ -60,7 +75,7 @@ struct AttachmentPreviewView: View {
         // Nonisolated async helper — runs off the main actor.
         let decoded = await Self.decodeImage(previewUrl: previewUrl)
         if let decoded {
-            phase = .ready(Image(decoded, scale: 1, label: Text(attachment.filename)))
+            phase = .ready(UIImage(cgImage: decoded, scale: 1, orientation: .up))
         } else {
             phase = .unavailable
         }
