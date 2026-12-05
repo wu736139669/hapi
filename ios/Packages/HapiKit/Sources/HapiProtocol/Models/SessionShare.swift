@@ -45,6 +45,26 @@ public struct SessionShareEnvelope: Codable, Equatable, Sendable {
     }
 }
 
+/// One entry of `GET /api/session-shares`. The hub also returns the session
+/// summary; the list only needs the share's session id, so the extra field is
+/// deliberately not decoded.
+public struct SessionShareListEntry: Codable, Equatable, Sendable {
+    public var share: SessionShare
+
+    public init(share: SessionShare) {
+        self.share = share
+    }
+}
+
+/// `GET /api/session-shares` — every active share in the namespace.
+public struct SessionShareListResponse: Codable, Equatable, Sendable {
+    public var shares: [SessionShareListEntry]
+
+    public init(shares: [SessionShareListEntry]) {
+        self.shares = shares
+    }
+}
+
 /// The browser-facing share URL: the hub origin plus the web app's
 /// `/shared-session/<token>` route (web `buildSessionShareUrl`). A native
 /// client has no PWA origin of its own, so the hub origin is the share host.

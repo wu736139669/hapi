@@ -104,6 +104,10 @@ public struct AgentState: Codable, Equatable, Sendable {
     public var completedRequests: [String: AgentStateCompletedRequest]?
     /// Epoch ms when the agent started compacting its context; nil otherwise.
     public var contextCompactionStartedAt: Int?
+    /// Provider-reported active steerable turn (`steeringActive` in
+    /// `shared/src/schemas.ts`). Steer is offered only while this is true
+    /// (pi uses `thinking` instead).
+    public var steeringActive: Bool?
 
     public init(
         controlledByUser: Bool? = nil,
@@ -111,7 +115,8 @@ public struct AgentState: Codable, Equatable, Sendable {
         requests: [String: AgentStateRequest]? = nil,
         completedRequests: [String: AgentStateCompletedRequest]? = nil,
         codexPlanProposalId: String? = nil,
-        contextCompactionStartedAt: Int? = nil
+        contextCompactionStartedAt: Int? = nil,
+        steeringActive: Bool? = nil
     ) {
         self.controlledByUser = controlledByUser
         self.startingMode = startingMode
@@ -119,5 +124,6 @@ public struct AgentState: Codable, Equatable, Sendable {
         self.requests = requests
         self.completedRequests = completedRequests
         self.contextCompactionStartedAt = contextCompactionStartedAt
+        self.steeringActive = steeringActive
     }
 }

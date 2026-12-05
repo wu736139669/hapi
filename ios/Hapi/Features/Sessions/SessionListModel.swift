@@ -21,6 +21,9 @@ struct SessionRowUI: Identifiable, Equatable {
     /// Raw flavor id (`claude`, `codex`, …); labels resolve via the catalog.
     let flavor: String?
     let unread: Bool
+    /// The owner has an active public share for this session (web
+    /// `sharedSessionIds`, `sessionShare.activeShort`).
+    let shared: Bool
 
     var id: String { summary.id }
     var status: SessionRowStatus? { SessionRowStatus(summary: summary) }
@@ -30,6 +33,12 @@ struct SessionRowUI: Identifiable, Equatable {
     }
     /// Only a running job is shown; finished ones leave no trace on the row.
     var runningJob: AttachedJob? { summary.runningAttachedJob }
+    /// Agent work indicator. Deliberately independent of pending requests:
+    /// a working session can also be waiting on approval, and the row shows
+    /// both (the request symbol sits beside the title).
+    var showsWorkSpinner: Bool {
+        summary.thinking || (summary.active && summary.backgroundTaskCount > 0)
+    }
     /// Message-content search context; replaces the project line while a
     /// content query is active (the row keeps its two-line contract).
     var contentSnippet: String?
@@ -292,6 +301,10 @@ final class SessionListModel {
     /// Hub message-content search; nil in tests that only exercise the local
     /// metadata index.
     private let contentSearch: ((String, [String]) async throws -> SessionContentSearchResponse)?
+    /// Active public shares in this namespace (web `useSessionShares`); rows
+    /// carry a "Shared" mark. Nil in tests that do not exercise shares.
+    private let loadShares: (() async throws -> [SessionShare])?
+    private(set) var sharedSessionIds: Set<String> = []
 
     /// Not persisted: a new home / hub starts with all sessions.
     private(set) var filters = SessionListFilters() {
@@ -341,7 +354,8 @@ final class SessionListModel {
                     sessionIds: sessionIds,
                     limit: min(100, max(50, sessionIds.count))
                 )
-            }
+            },
+            loadShares: { try await api.sessionShares() }
         )
     }
 
@@ -355,7 +369,8 @@ final class SessionListModel {
         orderPrefs: SessionListOrderPrefs? = nil,
         hubUrl: String,
         drafts: (any ChatDrafts)? = nil,
-        contentSearch: ((String, [String]) async throws -> SessionContentSearchResponse)? = nil
+        contentSearch: ((String, [String]) async throws -> SessionContentSearchResponse)? = nil,
+        loadShares: (() async throws -> [SessionShare])? = nil
     ) {
         self.sessionStore = sessionStore
         self.machineStore = machineStore
@@ -365,6 +380,7 @@ final class SessionListModel {
         self.hubUrl = hubUrl
         self.drafts = drafts
         self.contentSearch = contentSearch
+        self.loadShares = loadShares
     }
 
     // MARK: - Derived state
@@ -634,6 +650,7 @@ final class SessionListModel {
             worktree: worktree?.isEmpty == false ? worktree : nil,
             flavor: summary.metadata?.flavor,
             unread: unread,
+            shared: sharedSessionIds.contains(summary.id),
             contentSnippet: snippet,
             contentSearchTruncated: truncated
         )
@@ -773,10 +790,15 @@ final class SessionListModel {
     }
 
     /// Use the worktree's owning project, not its temporary checkout name.
-    /// The home needs a scan key, not a repeated path or machine inventory.
+    /// Web `getGroupDisplayName`: the last two path components, so a
+    /// session's second line reads like the H5 sidebar (`Projects/hapi`).
     static func projectLabel(_ summary: SessionSummary) -> String? {
         guard let path = summary.metadata?.worktree?.basePath ?? summary.metadata?.path else { return nil }
-        return path.split(whereSeparator: { $0 == "/" || $0 == "\\" }).last.map(String.init)
+        let components = path
+            .split(whereSeparator: { $0 == "/" || $0 == "\\" })
+            .map(String.init)
+        guard !components.isEmpty else { return nil }
+        return components.suffix(2).joined(separator: "/")
     }
 
     // MARK: - Actions
@@ -806,9 +828,18 @@ final class SessionListModel {
             hasRefreshedOnce = true
             do { try await machineStore.refresh() }
             catch { actionError = error.localizedDescription }
+            await refreshShares()
         } catch {
             isOffline = true
         }
+    }
+
+    /// Shares are a secondary ornament, not the list itself: a failed fetch
+    /// keeps the previous marks instead of surfacing an error.
+    private func refreshShares() async {
+        guard let loadShares else { return }
+        guard let shares = try? await loadShares() else { return }
+        sharedSessionIds = Set(shares.map(\.sessionId))
     }
 
     /// `PUT /sessions/:id/pin` with store-side optimistic re-sort; failures
@@ -953,22 +984,61 @@ final class SessionListModel {
     }
 }
 
-/// Compact relative-age label for list rows ("now", "5m", "3h", "2d").
-/// Minute granularity is deliberate: it is why sub-minute `activeAt` churn
-/// can be dropped as render-irrelevant (`sse.md#keep-alive-noise`). Mirrors
-/// the Android reference (`formatRelativeAge`).
+/// Which relative-age bucket a timestamp falls in (web
+/// `formatRelativeTime`): under a minute, minutes, hours, days, or an
+/// absolute date once it is a week old. Pure so tests do not depend on the
+/// host locale's translations.
+enum RelativeAgeBucket: Equatable {
+    case justNow
+    case minutes(Int)
+    case hours(Int)
+    case days(Int)
+    case absolute
+
+    init(now: Date, thenEpochMs: Int) {
+        // Wire rows can carry seconds, not milliseconds (web treats < 1e12 as s).
+        let thenMs = thenEpochMs < 1_000_000_000_000 ? thenEpochMs * 1000 : thenEpochMs
+        let delta = Int(now.timeIntervalSince1970 * 1000) - thenMs
+        guard delta >= 60_000 else {
+            self = .justNow
+            return
+        }
+        let minutes = delta / 60_000
+        if minutes < 60 {
+            self = .minutes(minutes)
+            return
+        }
+        let hours = minutes / 60
+        if hours < 24 {
+            self = .hours(hours)
+            return
+        }
+        let days = hours / 24
+        self = days < 7 ? .days(days) : .absolute
+    }
+}
+
+/// Compact relative-age label for list rows, matching web
+/// `formatRelativeTime`: just now, `5 min ago`, `3 hours ago`, `2 days ago`,
+/// then an absolute `yyyy/MM/dd` date. Minute granularity is deliberate: it
+/// is why sub-minute `activeAt` churn can be dropped as render-irrelevant
+/// (`sse.md#keep-alive-noise`).
 func formatRelativeAge(now: Date, thenEpochMs: Int) -> String {
-    let delta = Int(now.timeIntervalSince1970 * 1000) - thenEpochMs
-    if delta < 60_000 { return String(localized: "now") }
-    let minutes = delta / 60_000
-    if minutes < 60 { return "\(minutes)m" }
-    let hours = minutes / 60
-    if hours < 24 { return "\(hours)h" }
-    let days = hours / 24
-    if days < 7 { return "\(days)d" }
-    let weeks = days / 7
-    if weeks < 5 { return "\(weeks)w" }
-    let months = days / 30
-    if months < 12 { return "\(months)mo" }
-    return "\(days / 365)y"
+    switch RelativeAgeBucket(now: now, thenEpochMs: thenEpochMs) {
+    case .justNow:
+        return String(localized: "now")
+    case .minutes(let minutes):
+        return String(format: String(localized: "%lld min ago"), minutes)
+    case .hours(let hours):
+        return String(format: String(localized: "%lld hours ago"), hours)
+    case .days(let days):
+        return String(format: String(localized: "%lld days ago"), days)
+    case .absolute:
+        let thenMs = thenEpochMs < 1_000_000_000_000 ? thenEpochMs * 1000 : thenEpochMs
+        let date = Date(timeIntervalSince1970: Double(thenMs) / 1000)
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.dateFormat = "yyyy/MM/dd"
+        return formatter.string(from: date)
+    }
 }

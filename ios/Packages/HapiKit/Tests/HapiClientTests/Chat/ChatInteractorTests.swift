@@ -775,6 +775,40 @@ struct ChatInteractorTests {
         #expect(harness.interactor.directSendLocalIds.isEmpty)
     }
 
+    /// Web #1839: cancelling an already-indeterminate row returns `busy` (the
+    /// CLI still holds it). The row must leave the bar anyway — restoring it
+    /// unchanged made Cancel/Retry appear dead.
+    @Test func cancelOnBusyIndeterminateRowHidesItInsteadOfRestoringIt() async throws {
+        let harness = try await ChatInteractionHarness()
+        await harness.window().ingestSSEMessages([
+            WindowMessage(wire: queuedServerRow(id: "srv-9", localId: "l-9", text: "stuck"))
+        ])
+        let window = await harness.window()
+        await window.markIndeterminate(localIds: ["l-9"])
+        #expect(await eventually {
+            harness.interactor.queuedRows.contains { $0.id == "srv-9" && $0.indeterminate }
+        })
+
+        await harness.performer.script(
+            "DELETE", "/api/sessions/sess-1/messages/srv-9",
+            json: #"{"status":"busy","localId":"l-9"}"#
+        )
+        harness.interactor.cancelQueuedMessage("srv-9")
+
+        #expect(await eventually { harness.interactor.queuedRows.isEmpty },
+                "A busy cancel on an indeterminate row leaves the bar")
+        // The durable row survives, still unknown, so a late consume settles it.
+        #expect(await eventually {
+            let row = await harness.row(localId: "l-9")
+            return row?.status == .indeterminate && row?.queueDismissed == true
+        })
+        // Requeued means the delivery came back to the FIFO: visible again.
+        await window.markRequeued(localIds: ["l-9"])
+        #expect(await eventually {
+            harness.interactor.queuedRows.contains { $0.id == "srv-9" && !$0.indeterminate }
+        })
+    }
+
     @Test func queuedCancelInvokedRaceIngestsTheAuthoritativeRowAsSent() async throws {
         let harness = try await ChatInteractionHarness()
         await harness.window().ingestSSEMessages([
@@ -800,7 +834,10 @@ struct ChatInteractorTests {
     }
 
     @Test func steerPostsAndAnInvokedAnswerReconcilesAMissedConsume() async throws {
-        let harness = try await ChatInteractionHarness(detail: chatDetail(thinking: true))
+        let harness = try await ChatInteractionHarness(detail: chatDetail(
+            thinking: true,
+            agentState: AgentState(steeringActive: true)
+        ))
         await harness.window().ingestSSEMessages([
             WindowMessage(wire: queuedServerRow(id: "srv-2", localId: "l-2", text: "steer me"))
         ])

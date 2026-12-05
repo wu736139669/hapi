@@ -11,7 +11,7 @@ public final class DisplayPrefs {
     public static let listFontScaleKey = "settings.sessionListFontScale"
     public static let codeFontSizeKey = "settings.codeFontSize"
 
-    public static let listFontScales: [Double] = [0.8, 0.9, 1.0, 1.1, 1.2, 1.3]
+    public static let listFontScales: [Double] = [0.6, 0.7, 0.8, 0.9, 1.0, 1.1, 1.2, 1.3]
     public static let codeFontSizes: [Double] = [9, 11, 13, 15, 17]
 
     public static let defaultListFontScale = 1.0

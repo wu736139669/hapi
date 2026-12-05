@@ -24,6 +24,13 @@ extension APIClient {
         return response.share
     }
 
+    /// `GET /api/session-shares` — active shares in this namespace, for the
+    /// list's "Shared" marks.
+    public func sessionShares() async throws -> [SessionShare] {
+        let response: SessionShareListResponse = try await request(.get, "/api/session-shares")
+        return response.shares.map(\.share)
+    }
+
     public func revokeSessionShare(id: String) async throws {
         try await requestVoid(
             .delete,

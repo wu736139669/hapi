@@ -68,6 +68,11 @@ public final class WindowMessage: Sendable, Equatable {
     // MARK: Client-side
 
     public let status: MessageStatus?
+    /// Web `queueDismissed` (#1839): the operator cancelled an
+    /// already-indeterminate queued row. The row stays in the window (so a
+    /// late `messages-consumed` can still settle it into the transcript) but
+    /// is hidden from the queued bar. Cleared by requeue/consume.
+    public let queueDismissed: Bool
 
     public init(
         contentRevision: Int? = nil,
@@ -78,7 +83,8 @@ public final class WindowMessage: Sendable, Equatable {
         createdAt: Int,
         invokedAt: InvokedAtField = .absent,
         scheduledAt: Int? = nil,
-        status: MessageStatus? = nil
+        status: MessageStatus? = nil,
+        queueDismissed: Bool = false
     ) {
         self.contentRevision = contentRevision
         self.id = id
@@ -89,6 +95,7 @@ public final class WindowMessage: Sendable, Equatable {
         self.invokedAt = invokedAt
         self.scheduledAt = scheduledAt
         self.status = status
+        self.queueDismissed = queueDismissed
     }
 
     /// Wrap a wire row. `DecryptedMessage` collapses the invokedAt tri-state
@@ -153,7 +160,7 @@ public final class WindowMessage: Sendable, Equatable {
             contentRevision: contentRevision,
             id: id, seq: seq, localId: localId, content: content,
             createdAt: createdAt, invokedAt: .number(invokedAt),
-            scheduledAt: scheduledAt, status: status
+            scheduledAt: scheduledAt, status: status, queueDismissed: queueDismissed
         )
     }
 
@@ -167,7 +174,18 @@ public final class WindowMessage: Sendable, Equatable {
             contentRevision: contentRevision,
             id: id, seq: seq, localId: localId, content: content,
             createdAt: createdAt, invokedAt: invokedAt,
-            scheduledAt: scheduledAt, status: status
+            scheduledAt: scheduledAt, status: status, queueDismissed: queueDismissed
+        )
+    }
+
+    /// Copy with the bar-dismissed hold set or cleared (web `queueDismissed`).
+    public func withQueueDismissed(_ dismissed: Bool) -> WindowMessage {
+        guard dismissed != queueDismissed else { return self }
+        return WindowMessage(
+            contentRevision: contentRevision,
+            id: id, seq: seq, localId: localId, content: content,
+            createdAt: createdAt, invokedAt: invokedAt,
+            scheduledAt: scheduledAt, status: status, queueDismissed: dismissed
         )
     }
 
@@ -198,6 +216,7 @@ extension WindowMessage: Codable {
     private enum CodingKeys: String, CodingKey {
         case contentRevision
         case id, seq, localId, content, createdAt, invokedAt, scheduledAt, status
+        case queueDismissed
     }
 
     public convenience init(from decoder: Decoder) throws {
@@ -224,7 +243,8 @@ extension WindowMessage: Codable {
             // Unknown status strings degrade to nil (Android `fromWire`) —
             // a new client-side state must not break snapshot hydration.
             status: (try container.decodeIfPresent(String.self, forKey: .status))
-                .flatMap(MessageStatus.init(rawValue:))
+                .flatMap(MessageStatus.init(rawValue:)),
+            queueDismissed: try container.decodeIfPresent(Bool.self, forKey: .queueDismissed) ?? false
         )
     }
 
@@ -248,6 +268,7 @@ extension WindowMessage: Codable {
         }
         try container.encodeIfPresent(scheduledAt, forKey: .scheduledAt)
         try container.encodeIfPresent(status?.rawValue, forKey: .status)
+        if queueDismissed { try container.encode(true, forKey: .queueDismissed) }
     }
 }
 

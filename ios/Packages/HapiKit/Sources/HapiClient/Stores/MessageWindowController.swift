@@ -721,6 +721,14 @@ public actor MessageWindowController {
         persist()
     }
 
+    /// Hide an indeterminate row from the queued bar without deleting the
+    /// durable record (web `queueDismissed`, #1839). A late consume still
+    /// settles it into the transcript.
+    public func markQueueDismissed(localIds: [String]) {
+        update { MessageWindowLogic.markQueueDismissed($0, localIds: localIds) }
+        persist()
+    }
+
     /// SSE `message-cancelled` / optimistic DELETE removal
     /// (web `removeOptimisticMessage`).
     public func removeMessage(localIdOrId: String) {

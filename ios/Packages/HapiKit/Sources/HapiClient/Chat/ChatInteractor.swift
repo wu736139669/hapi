@@ -668,8 +668,23 @@ public final class ChatInteractor {
     public var queuedRows: [QueuedMessageRow] {
         guard let windowState else { return [] }
         let thinking = currentSessionState().thinking
+        // Web `steeringSupported` + `hasActiveSteeringTurn`: hide Steer for
+        // flavors that cannot take it, and require the provider's active-turn
+        // signal (`steeringActive`, or `thinking` for pi).
+        let detail = sessionStore.detail(for: sessionId)
+        let steeringActive: Bool = {
+            if let detail {
+                return SessionSteering.hasActiveTurn(detail)
+            }
+            let summary = sessionStore.sessions.first { $0.id == sessionId }
+            let flavor = summary?.metadata?.flavor?.lowercased()
+            return SessionSteering.isSupported(summary?.metadata)
+                && (flavor == "pi" ? summary?.thinking == true : false)
+        }()
         let queued = windowState.messages.filter {
-            $0.isQueuedForInvocation && $0.localId.map(directSendLocalIds.contains) != true
+            $0.isQueuedForInvocation
+                && !$0.queueDismissed
+                && $0.localId.map(directSendLocalIds.contains) != true
         }
         let sorted = queued.enumerated().sorted { lhs, rhs in
             let lhsScheduled = lhs.element.scheduledAt != nil
@@ -690,7 +705,8 @@ public final class ChatInteractor {
                 attachmentNames: preview.attachmentNames,
                 scheduledAt: row.scheduledAt,
                 canAct: canAct,
-                canSteer: canAct && thinking && row.scheduledAt == nil && row.status != .indeterminate,
+                canSteer: canAct && steeringActive && thinking
+                    && row.scheduledAt == nil && row.status != .indeterminate,
                 indeterminate: row.status == .indeterminate
             )
         }
@@ -698,10 +714,25 @@ public final class ChatInteractor {
 
     /// Cancel one queued message: optimistic removal, `DELETE`; an `invoked`
     /// answer means the agent already consumed it — ingest the authoritative
-    /// row as sent (web `useCancelQueuedMessage`). Errors restore the row.
+    /// row as sent (web `useCancelQueuedMessage`). A `busy` answer for an
+    /// already-indeterminate row hides it instead of restoring it (#1839):
+    /// the operator asked for it to go away, and the hub keeps the durable
+    /// record so a late consume can still settle it.
     public func cancelQueuedMessage(_ messageId: String) {
         Task { [weak self] in
             _ = await self?.cancelQueuedInternal(messageId)
+        }
+    }
+
+    /// Force-dismiss an indeterminate row without claiming cancellation (web
+    /// `queueDismissed`): the bar stops showing it, the row stays durable.
+    public func dismissQueuedMessage(_ messageId: String) {
+        Task { [weak self] in
+            guard let self else { return }
+            let store = await self.windowController()
+            guard let row = await store.state.messages.first(where: { $0.id == messageId }),
+                  let localId = row.localId, row.status == .indeterminate else { return }
+            await store.markQueueDismissed(localIds: [localId])
         }
     }
 
@@ -721,6 +752,7 @@ public final class ChatInteractor {
         queuedOpPending = true
         defer { queuedOpPending = false }
         let localId = row.localId ?? row.id
+        let wasIndeterminate = row.status == .indeterminate
         await store.removeMessage(localIdOrId: localId)
         do {
             switch try await api.cancelMessage(sessionId: sessionId, messageId: messageId) {
@@ -730,7 +762,13 @@ public final class ChatInteractor {
                 await store.applyCancelInvoked(localId: localId, message: WindowMessage(wire: message))
                 return .invoked
             case .busy:
-                await store.appendOptimistic(row.withDeliveryState("indeterminate"))
+                // A row that was already indeterminate was never going to be
+                // cancelled by the hub (the CLI still holds its reservation).
+                // Restoring it unchanged made the button look dead; keep it
+                // hidden with the queueDismissed hold instead (#1839).
+                await store.appendOptimistic(
+                    row.withDeliveryState("indeterminate").withQueueDismissed(wasIndeterminate)
+                )
                 try? await store.reconcileQueuedState()
                 return .busy
             }

@@ -838,7 +838,7 @@ struct SessionRowView: View {
                 detailLine
             }
         }
-        // Separators start under the text column, as in Mail and Messages.
+        // Separators start under the text column, matching H5's inset hairline.
         .alignmentGuide(.listRowSeparatorLeading) { _ in metrics.iconSize + metrics.iconSpacing }
         .accessibilityElement(children: .combine)
         .accessibilityValue(accessibilityState)
@@ -846,48 +846,56 @@ struct SessionRowView: View {
     }
 
     /// The agent owns the leading column; its presence badge carries the
-    /// session state instead of dimming disconnected rows.
+    /// session state instead of dimming disconnected rows. H5 draws the
+    /// brand mark bare on the row — no tile behind it.
     private var agentIcon: some View {
-        ZStack {
-            RoundedRectangle(cornerRadius: metrics.iconSize * 0.28, style: .continuous)
-                .fill(theme.surface)
-            AgentFlavorIconView(flavor: row.flavor, size: metrics.iconSize * 0.72)
-        }
-        .frame(width: metrics.iconSize, height: metrics.iconSize)
-        // Archived rows read as clearly inactive: desaturated icon and a
-        // quieter title/detail, like the web sidebar's archived treatment.
-        .saturation(isArchived ? 0 : 1)
-        .opacity(isArchived ? 0.55 : 1)
-        .overlay(alignment: .bottomTrailing) {
-            SessionPresenceBadge(presence: row.presence, size: metrics.iconSize * 0.3)
-                .offset(x: 2, y: 2)
-        }
+        AgentFlavorIconView(flavor: row.flavor, size: metrics.iconSize * 0.86)
+            .frame(width: metrics.iconSize, height: metrics.iconSize)
+            // Archived rows read as clearly inactive: desaturated icon and a
+            // quieter title/detail, like the web sidebar's archived treatment.
+            .saturation(isArchived ? 0 : 1)
+            .opacity(isArchived ? 0.55 : 1)
+            .overlay(alignment: .bottomTrailing) {
+                SessionPresenceBadge(presence: row.presence, size: metrics.iconSize * 0.3)
+                    .offset(x: 2, y: 2)
+            }
     }
 
+    /// Title row: the name plus its attention symbol and shared mark, as on
+    /// the H5 sidebar. The timestamp moved to the second line so a long
+    /// title keeps the width it needs.
     private var titleLine: some View {
-        HStack(spacing: 8) {
+        HStack(spacing: 6) {
             Text(verbatim: row.title)
                 .font(.system(size: metrics.titleSize, weight: row.unread && !isArchived ? .semibold : .regular))
                 .foregroundStyle(isArchived ? theme.textSecondary : theme.textPrimary)
                 .lineLimit(1)
             Spacer(minLength: 4)
-            // Unread is a semibold title plus an accent timestamp, not a
-            // dot: the presence badge is the row's only dot.
-            // Minute ticks redraw only this label, not the list.
-            TimelineView(.periodic(from: .now, by: 60)) { context in
-                Text(verbatim: formatRelativeAge(now: context.date, thenEpochMs: row.summary.updatedAt))
+            if let status = row.status {
+                Image(systemName: status.symbolName)
+                    .symbolVariant(.none)
+                    .symbolRenderingMode(.monochrome)
+                    .font(.system(size: metrics.detailSize))
+                    .foregroundStyle(attentionColor)
+                    // One slot keeps every attention symbol aligned.
+                    .frame(width: metrics.statusSlotSize, height: metrics.statusSlotSize)
+                    .fixedSize()
+                    .layoutPriority(1)
+                    .accessibilityLabel(statusAccessibilityText(status))
             }
-            .font(.system(size: metrics.detailSize, weight: row.unread && !isArchived ? .semibold : .regular))
-            .foregroundStyle(isArchived ? theme.textHint : (row.unread ? theme.accent : theme.textSecondary))
-            .monospacedDigit()
-            .fixedSize()
+            if row.shared {
+                SessionSharedBadge(size: metrics.detailSize)
+                    .layoutPriority(1)
+            }
         }
     }
 
     /// Project/machine in pinned and bucket sections; worktree name inside a
-    /// folder group. Routine activity lives on the icon badge.
+    /// folder group. Routine activity lives on the icon badge; the same name
+    /// that the H5 row shows (last two path components) keeps the two apps
+    /// readable side by side.
     private var detailLine: some View {
-        HStack(alignment: .center, spacing: 0) {
+        HStack(alignment: .center, spacing: 6) {
             if let snippet = row.contentSnippet {
                 HStack(spacing: 4) {
                     Image(systemName: "text.magnifyingglass")
@@ -910,37 +918,37 @@ struct SessionRowView: View {
                     .lineLimit(1)
                     .accessibilityHidden(detailText == nil)
             }
-            Spacer(minLength: 12)
+            Spacer(minLength: 8)
             if let pullRequest = row.pullRequest {
                 pullRequestBadge(pullRequest)
             }
-            if showsSpinner {
-                ProgressView()
-                    .progressViewStyle(.circular)
-                    .controlSize(.mini)
-                    .tint(spinnerColor)
-                    // Same slot as the attention symbols so rows align.
+            if row.showsWorkSpinner {
+                // Drawn, not a UIKit ProgressView: the system control stops
+                // animating when a List cell is reconfigured, which is why
+                // the old indicator looked stuck on many rows.
+                SessionSpinner(color: spinnerColor, lineWidth: max(1.3, metrics.statusSlotSize * 0.11))
                     .frame(width: metrics.statusSlotSize, height: metrics.statusSlotSize)
                     .fixedSize()
                     .layoutPriority(1)
-                    .accessibilityLabel(Text("Running"))
-            } else if let status = row.status {
-                Image(systemName: status.symbolName)
-                    .symbolVariant(.none)
-                    .symbolRenderingMode(.monochrome)
-                    .foregroundStyle(attentionColor)
-                    // One slot keeps every attention symbol aligned.
-                    .frame(width: metrics.statusSlotSize, height: metrics.statusSlotSize)
-                    .fixedSize()
-                    .layoutPriority(1)
-                    .accessibilityLabel(statusAccessibilityText(status))
-            } else if isArchived {
+            }
+            if isArchived {
                 Image(systemName: "archivebox")
+                    .font(.system(size: metrics.detailSize * 0.9))
                     .frame(width: metrics.statusSlotSize, height: metrics.statusSlotSize)
                     .fixedSize()
                     .layoutPriority(1)
                     .accessibilityLabel(Text("Archived"))
             }
+            // Unread is a semibold title plus an accent timestamp, not a
+            // dot: the presence badge is the row's only dot.
+            // Minute ticks redraw only this label, not the list.
+            TimelineView(.periodic(from: .now, by: 60)) { context in
+                Text(verbatim: formatRelativeAge(now: context.date, thenEpochMs: row.summary.updatedAt))
+            }
+            .font(.system(size: metrics.detailSize, weight: row.unread && !isArchived ? .semibold : .regular))
+            .foregroundStyle(isArchived ? theme.textHint : (row.unread ? theme.link : theme.textSecondary))
+            .monospacedDigit()
+            .fixedSize()
         }
         .font(.system(size: metrics.detailSize))
         .foregroundStyle(isArchived ? theme.textHint : theme.textSecondary)
@@ -972,12 +980,11 @@ struct SessionRowView: View {
     }
 
     /// Thinking rows get the green spinner; background-only work gets the
-    /// blue one. Pending attention keeps its symbol instead.
-    private var showsSpinner: Bool {
-        if row.status == nil && row.summary.thinking { return true }
-        return row.status == nil
-            && row.summary.active
-            && row.summary.backgroundTaskCount > 0
+    /// blue one. Pending attention keeps its symbol beside the title and no
+    /// longer suppresses the spinner — a working session can wait for an
+    /// approval at the same time.
+    private var spinnerColor: Color {
+        row.summary.thinking ? theme.success : SessionPresenceBadge.backgroundWorkColor
     }
 
     /// Archived sessions stay in their directory section (so history remains
@@ -990,10 +997,6 @@ struct SessionRowView: View {
     private var accessibilityState: Text {
         if isArchived { return Text("Archived") }
         return row.unread ? Text("Unread") : Text(verbatim: "")
-    }
-
-    private var spinnerColor: Color {
-        row.summary.thinking ? theme.success : theme.accent
     }
 
     private var detailText: String? {

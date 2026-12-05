@@ -18,7 +18,7 @@ struct DisplayPrefsTests {
         let prefs = DisplayPrefs(defaults: defaults)
         #expect(prefs.listFontScale == 1.0)
         #expect(prefs.codeFontSize == 13.0)
-        #expect(DisplayPrefs.listFontScales == [0.8, 0.9, 1.0, 1.1, 1.2, 1.3])
+        #expect(DisplayPrefs.listFontScales == [0.6, 0.7, 0.8, 0.9, 1.0, 1.1, 1.2, 1.3])
         #expect(DisplayPrefs.codeFontSizes == [9, 11, 13, 15, 17])
     }
 

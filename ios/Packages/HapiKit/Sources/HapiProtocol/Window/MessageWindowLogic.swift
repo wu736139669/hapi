@@ -304,6 +304,20 @@ public enum MessageWindowLogic {
         trimLimit: Int = MessageWindowConstants.visibleWindowSize
     ) -> MessageWindowState {
         let retainedResponseMessages = responseMessages.filter { shouldRetainWindowMessage($0) }
+        // Web `applyLatestResponse`: a force-dismissed indeterminate row keeps
+        // its hold when the authoritative page re-delivers it (#1839).
+        let dismissedIds = Set(
+            previous.messages
+                .filter(\.queueDismissed)
+                .map(\.id)
+        )
+        let retainedWithHolds = retainedResponseMessages.map { message in
+            dismissedIds.contains(message.id)
+                && message.invokedAtNumber == nil
+                && message.status == .indeterminate
+                ? message.withQueueDismissed(true)
+                : message
+        }
         let concurrentServerRows = previous.messages.filter { message in
             !message.isOptimistic && requestBaseline[message.id] !== message
         }
@@ -312,7 +326,7 @@ public enum MessageWindowLogic {
                 message.isOptimistic || requestBaseline[message.id] !== message
             }
             : previous.messages
-        let authoritative = MessageMerge.mergeMessages(preserved, retainedResponseMessages)
+        let authoritative = MessageMerge.mergeMessages(preserved, retainedWithHolds)
         let incoming = MessageMerge.mergeMessages(authoritative, concurrentServerRows)
         let trim = trimPreservingQueued(
             incoming,
@@ -700,16 +714,38 @@ public enum MessageWindowLogic {
     public static func markRequeued(
         _ previous: MessageWindowState,
         localIds: [String]
+    ) -> MessageWindowState {        if localIds.isEmpty { return previous }
+        let idSet = Set(localIds)
+        var changed = false
+        let messages = previous.messages.map { message -> WindowMessage in
+            guard let localId = message.localId, idSet.contains(localId),
+                  message.status == .indeterminate || message.queueDismissed else {
+                return message
+            }
+            changed = true
+            // Web `markMessagesRequeued`: clearing the hold includes the
+            // force-dismiss, so a row that came back to the FIFO is visible.
+            return message.withStatus(.queued).withQueueDismissed(false)
+        }
+        return changed ? settingMessages(previous, messages) : previous
+    }
+
+    /// Web `markMessagesIndeterminate` honouring the force-dismiss hold: an
+    /// already-hidden row stays hidden.
+    public static func markQueueDismissed(
+        _ previous: MessageWindowState,
+        localIds: [String]
     ) -> MessageWindowState {
         if localIds.isEmpty { return previous }
         let idSet = Set(localIds)
         var changed = false
         let messages = previous.messages.map { message -> WindowMessage in
-            guard let localId = message.localId, idSet.contains(localId), message.status == .indeterminate else {
+            guard let localId = message.localId, idSet.contains(localId),
+                  message.status == .indeterminate, !message.queueDismissed else {
                 return message
             }
             changed = true
-            return message.withStatus(.queued)
+            return message.withQueueDismissed(true)
         }
         return changed ? settingMessages(previous, messages) : previous
     }
@@ -746,11 +782,15 @@ public enum MessageWindowLogic {
             }
             let needsStatus = message.status != .sent
             let needsInvokedAt = message.hasExplicitNullInvokedAt
-            if !needsStatus && !needsInvokedAt { return message }
+            let needsClearDismiss = message.queueDismissed
+            if !needsStatus && !needsInvokedAt && !needsClearDismiss { return message }
             changed = true
             var next = message
             if needsStatus { next = next.withStatus(.sent) }
             if needsInvokedAt { next = next.withInvokedAt(invokedAt) }
+            // Web `markMessagesConsumed` also clears the force-dismiss hold:
+            // the row now belongs to the transcript, not the bar.
+            if needsClearDismiss { next = next.withQueueDismissed(false) }
             return next
         }
         if !changed { return previous }

@@ -107,12 +107,12 @@ final class SessionRowStatusTests: XCTestCase {
         try await Task.sleep(for: .milliseconds(30))
         XCTAssertFalse(model.rows[0].unread)
         XCTAssertEqual(model.rows[0].status, .needsApproval(2))
-        XCTAssertEqual(model.rows[0].project, "hapi")
+        XCTAssertEqual(model.rows[0].project, "workspace/hapi")
 
         sessions.sessions[0].pendingRequestsCount = 0
         sessions.sessions[0].pendingRequestKinds = []
         XCTAssertNil(model.rows[0].status)
-        XCTAssertEqual(model.rows[0].project, "hapi")
+        XCTAssertEqual(model.rows[0].project, "workspace/hapi")
         sessions.sessions[0].thinking = true
         XCTAssertNil(model.rows[0].status)
         XCTAssertEqual(model.rows[0].presence, .working)
@@ -128,17 +128,71 @@ final class SessionRowStatusTests: XCTestCase {
         XCTAssertNil(model.rows[0].project)
     }
 
-    func testProjectIsOnlyTheRepositoryNameIncludingWorktreesAndWindowsPaths() {
+    /// Working rows keep their spinner while a pending approval is shown;
+    /// web draws both (spinner in the meta cluster, request symbol by the
+    /// title).
+    func testWorkSpinnerCoexistsWithAttentionAndIgnoresDisconnection() {
+        func row(_ summary: SessionSummary) -> SessionRowUI {
+            SessionRowUI(
+                summary: summary, title: "t", project: nil, machine: nil, worktree: nil,
+                flavor: nil, unread: false, shared: false,
+                contentSnippet: nil, contentSearchTruncated: false
+            )
+        }
+        var summary = HomeFilterTestData.summary("a", machine: nil)
+        summary.thinking = true
+        summary.pendingRequestsCount = 1
+        summary.pendingRequestKinds = [.permission]
+        XCTAssertEqual(row(summary).status, .needsApproval(1))
+        XCTAssertTrue(row(summary).showsWorkSpinner)
+        summary.thinking = false
+        summary.backgroundTaskCount = 2
+        XCTAssertTrue(row(summary).showsWorkSpinner)
+        summary.backgroundTaskCount = 0
+        XCTAssertFalse(row(summary).showsWorkSpinner)
+        summary.active = false
+        summary.backgroundTaskCount = 3
+        XCTAssertFalse(row(summary).showsWorkSpinner,
+                       "A disconnected session's stale background count is not work")
+    }
+
+    /// Web `getGroupDisplayName`: the last two path components, so the row's
+    /// second line reads like the H5 sidebar (`Projects/hapi`).
+    func testProjectLabelIsTheLastTwoPathComponentsIncludingWorktreesAndWindowsPaths() {
         var summary = HomeFilterTestData.summary("a", machine: "mac")
-        XCTAssertEqual(SessionListModel.projectLabel(summary), "hapi")
+        XCTAssertEqual(SessionListModel.projectLabel(summary), "workspace/hapi")
+        summary.metadata?.path = "/workspace/Projects/hapi"
+        XCTAssertEqual(SessionListModel.projectLabel(summary), "Projects/hapi")
         summary.metadata?.path = "C:\\workspace\\hapi\\"
-        XCTAssertEqual(SessionListModel.projectLabel(summary), "hapi")
+        XCTAssertEqual(SessionListModel.projectLabel(summary), "workspace/hapi")
         summary.metadata?.path = "/tmp/checkouts/generated-branch"
-        summary.metadata?.worktree = .init(basePath: "/workspace/hapi", branch: "feature", name: "generated-branch")
-        XCTAssertEqual(SessionListModel.projectLabel(summary), "hapi")
+        summary.metadata?.worktree = .init(basePath: "/workspace/moras-orbit", branch: "feature", name: "generated-branch")
+        XCTAssertEqual(SessionListModel.projectLabel(summary), "workspace/moras-orbit",
+                       "The owning project wins over the temporary checkout name")
         summary.metadata?.worktree = nil
         summary.metadata?.path = "/"
         XCTAssertNil(SessionListModel.projectLabel(summary))
+        summary.metadata?.path = "hapi"
+        XCTAssertEqual(SessionListModel.projectLabel(summary), "hapi")
+    }
+
+    func testRelativeAgeUsesTheH5Buckets() {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let ms = Int(now.timeIntervalSince1970 * 1000)
+        func bucket(_ offsetMs: Int) -> RelativeAgeBucket {
+            RelativeAgeBucket(now: now, thenEpochMs: ms - offsetMs)
+        }
+        XCTAssertEqual(bucket(30_000), .justNow)
+        XCTAssertEqual(bucket(5 * 60_000), .minutes(5))
+        XCTAssertEqual(bucket(10 * 3_600_000), .hours(10))
+        XCTAssertEqual(bucket(2 * 86_400_000), .days(2))
+        // Seconds are accepted, like the web (`value < 1e12` ⇒ seconds).
+        XCTAssertEqual(RelativeAgeBucket(now: now, thenEpochMs: ms / 1000 - 5 * 60), .minutes(5))
+        // A week or older shows the absolute day, as on web.
+        XCTAssertEqual(bucket(8 * 86_400_000), .absolute)
+        let old = formatRelativeAge(now: now, thenEpochMs: ms - 8 * 86_400_000)
+        XCTAssertEqual(old.count, 10, "Expected yyyy/MM/dd, got \(old)")
+        XCTAssertTrue(old.hasPrefix("20"), "Expected yyyy/MM/dd, got \(old)")
     }
 
     func testStatusCopyIsHumanFacing() {

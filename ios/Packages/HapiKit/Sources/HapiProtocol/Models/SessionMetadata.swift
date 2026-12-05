@@ -147,6 +147,11 @@ public struct SessionMetadata: Codable, Equatable, Sendable {
     public var copilotSessionId: String?
     public var piSessionId: String?
     public var dshSessionId: String?
+    /// Antigravity transport marker: only `"acp"` sessions can steer.
+    public var agyProtocol: String?
+    /// Cursor transport marker (`"acp"` / `"stream-json"`); steering is
+    /// gated on it (see `SessionSteering`).
+    public var cursorSessionProtocol: String?
     /// Pi model with its provider (`session.model` holds only the id).
     public var piSelectedModel: PiModelReference?
     /// User-message `localId`s with a native fork/rewind point.
@@ -183,6 +188,8 @@ public struct SessionMetadata: Codable, Equatable, Sendable {
         copilotSessionId: String? = nil,
         piSessionId: String? = nil,
         dshSessionId: String? = nil,
+        agyProtocol: String? = nil,
+        cursorSessionProtocol: String? = nil,
         piSelectedModel: PiModelReference? = nil,
         conversationHistoryPoints: [String: Bool]? = nil,
         externalRefs: [ExternalRef]? = nil
@@ -215,6 +222,8 @@ public struct SessionMetadata: Codable, Equatable, Sendable {
         self.copilotSessionId = copilotSessionId
         self.piSessionId = piSessionId
         self.dshSessionId = dshSessionId
+        self.agyProtocol = agyProtocol
+        self.cursorSessionProtocol = cursorSessionProtocol
         self.piSelectedModel = piSelectedModel
         self.conversationHistoryPoints = conversationHistoryPoints
         self.externalRefs = externalRefs

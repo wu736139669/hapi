@@ -75,7 +75,14 @@ public enum MessageMerge {
             } else {
                 replacement = message
             }
-            if byId.updateValue(replacement, forKey: message.id) == nil {
+            // Web `messages.ts`: a force-dismissed indeterminate row keeps its
+            // hold across refetches while it is still uninvoked and unknown.
+            let preserved = (current?.queueDismissed == true)
+                && replacement.invokedAtNumber == nil
+                && replacement.status == .indeterminate
+                ? replacement.withQueueDismissed(true)
+                : replacement
+            if byId.updateValue(preserved, forKey: message.id) == nil {
                 order.append(message.id)
             }
         }
