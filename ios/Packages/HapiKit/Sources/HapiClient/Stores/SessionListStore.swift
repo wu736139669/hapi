@@ -124,6 +124,7 @@ public final class SessionListStore: SessionListStoring {
     /// Manual refreshes and scheduled invalidations share the same in-flight
     /// request instead of opening overlapping list requests.
     @ObservationIgnored private var activeRefreshTask: Task<Void, Error>?
+    @ObservationIgnored private var activeDetailTasks: [String: Task<Session, Error>] = [:]
     /// Orders refresh responses "monotonic by start": a response is applied
     /// only when no later-started refresh already applied its own (the
     /// value-type equivalent of the reference's mutex ordering).
@@ -153,13 +154,23 @@ public final class SessionListStore: SessionListStoring {
     }
 
     /// `GET /api/sessions/:id` into the detail cache (chat open / resync).
+    /// Concurrent callers for the same session join the in-flight request.
     @discardableResult
     public func loadSessionDetail(_ sessionId: String) async throws -> Session {
-        var session = try await api.session(id: sessionId)
-        session.contentRevision = [details[sessionId]?.contentRevision, session.contentRevision].compactMap { $0 }.max()
-        session.readState = SessionReadState.merge(details[sessionId]?.readState, session.readState)
-        details[sessionId] = session
-        return session
+        if let existing = activeDetailTasks[sessionId] {
+            return try await existing.value
+        }
+        let task = Task { @MainActor [weak self] in
+            guard let self else { throw CancellationError() }
+            var session = try await self.api.session(id: sessionId)
+            session.contentRevision = [self.details[sessionId]?.contentRevision, session.contentRevision].compactMap { $0 }.max()
+            session.readState = SessionReadState.merge(self.details[sessionId]?.readState, session.readState)
+            self.details[sessionId] = session
+            return session
+        }
+        activeDetailTasks[sessionId] = task
+        defer { activeDetailTasks.removeValue(forKey: sessionId) }
+        return try await task.value
     }
 
     /// Local optimistic mutation of a cached detail (A-M3ab composer/config

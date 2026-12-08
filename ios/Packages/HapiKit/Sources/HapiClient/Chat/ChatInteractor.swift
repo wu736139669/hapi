@@ -232,7 +232,7 @@ public final class ChatInteractor {
     /// Opens the window, restores the draft, verifies optimistic queued rows
     /// against the hub (web queued-state reconciliation on chat open), and
     /// starts observing window state for the queued bar. Idempotent.
-    public func activate() {
+    public func activate(syncOnActivate: Bool = true) {
         guard !isActive else { return }
         isActive = true
         statesTask = Task { [weak self] in
@@ -241,9 +241,11 @@ public final class ChatInteractor {
             guard self.isActive, !Task.isCancelled else { return }
             self.controller = controller
             self.restoreDraft()
-            // Reconcile begins with a draining tail sync, so it also covers
-            // the catch-up the Android start() runs first.
-            Task { try? await controller.reconcileQueuedState() }
+            if syncOnActivate {
+                // Reconcile begins with a draining tail sync, so it also covers
+                // the catch-up the Android start() runs first.
+                Task { try? await controller.reconcileQueuedState() }
+            }
             let states = await controller.states()
             for await state in states {
                 guard !Task.isCancelled else { return }

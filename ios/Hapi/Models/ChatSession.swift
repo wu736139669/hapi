@@ -64,6 +64,12 @@ final class ChatSession {
     @ObservationIgnored private var consumeTask: Task<Void, Never>?
     @ObservationIgnored private var started = false
     @ObservationIgnored private var stopped = false
+    @ObservationIgnored private var startedPreservingHistory = false
+    @ObservationIgnored private var hasReceivedInitialHandshake = false
+    @ObservationIgnored private var initialSyncInFlight = false
+    @ObservationIgnored private var initialSyncSucceededAt: Date?
+
+    private static let initialSyncReuseWindow: TimeInterval = 5
 
     init(
         sessionId: String,
@@ -98,6 +104,7 @@ final class ChatSession {
     func start(preservingHistory: Bool = false) async {
         guard !started, !stopped else { return }
         started = true
+        startedPreservingHistory = preservingHistory
         registerActive(self)
         let controller = await windows.open(sessionId: sessionId)
         guard !stopped else { return }
@@ -111,9 +118,23 @@ final class ChatSession {
         guard !stopped else { return }
         windowController = controller
         startSessionSSE()
-        // Explicit catch-up on entry (the snapshot may be stale); the SSE
-        // handshake's own gap handling covers everything missed after this.
-        if !preservingHistory { Task { await controller.syncTail() } }
+        // Single explicit catch-up + queued-state reconciliation on entry.
+        // The initial cold SSE handshake reuses this in-flight/fresh sync so
+        // opening a chat does not fire redundant GET /messages requests.
+        if !preservingHistory {
+            initialSyncInFlight = true
+            Task { [weak self] in
+                do {
+                    try await controller.reconcileQueuedState()
+                    let failed = await controller.state.warning != nil
+                    self?.initialSyncInFlight = false
+                    self?.initialSyncSucceededAt = failed ? nil : Date()
+                } catch {
+                    self?.initialSyncInFlight = false
+                    self?.initialSyncSucceededAt = nil
+                }
+            }
+        }
     }
 
     /// Content-search jump: replace the window with the hub's bounded context
@@ -203,11 +224,21 @@ final class ChatSession {
         case .handshake(let resume, let subscriptionId):
             self.subscriptionId = subscriptionId
             onHandshake(subscriptionId)
-            // `.ok` = the replay that follows covers the gap. Anything else
-            // (including the verdict-less first connect) cannot prove
-            // continuity for this filter set.
+            let isInitialHandshake = !hasReceivedInitialHandshake
+            hasReceivedInitialHandshake = true
+            // `.ok` = the replay that follows covers the gap. On the very first
+            // cold connect right after `start()`, reuse the initial sync when it
+            // is in flight or just succeeded so chat open stays single-flight;
+            // offline opens (initial sync failed) and all mid-session reconnects
+            // still run full gap recovery.
             if resume != .ok {
-                recoverFromGap()
+                let coveredByInitialSync = isInitialHandshake
+                    && !startedPreservingHistory
+                    && (initialSyncInFlight
+                        || initialSyncSucceededAt.map { Date().timeIntervalSince($0) < Self.initialSyncReuseWindow } == true)
+                if !coveredByInitialSync {
+                    recoverFromGap()
+                }
             }
         case .event(let syncEvent):
             await route(syncEvent)
@@ -217,7 +248,8 @@ final class ChatSession {
 
     private func route(_ event: SyncEvent) async {
         switch event {
-        case .messageReceived, .messagesConsumed, .messageCancelled,
+        case .messageReceived, .messagesConsumed, .messagesIndeterminate,
+             .messagesRequeued, .messageCancelled,
              .messagesInvalidated, .scheduledMatured:
             // Message-stream family → the open window (the controller
             // re-checks the session id defensively).
@@ -239,35 +271,17 @@ final class ChatSession {
         }
     }
 
-    /// `resume: gap` on the session pipe (Android `requestFullResync` with a
-    /// session key): list + cached details + machines over REST, make sure
-    /// THIS detail exists even if it was never cached, and catch the window
-    /// up past any in-flight sync (web `resyncMessages`). Since M3a the
-    /// catch-up runs through `reconcileQueuedState()` — it begins with the
-    /// same draining tail sync and then verifies optimistic queued rows
-    /// against the hub (web queued-state reconciliation after a gap).
+    /// `resume: gap` on the session pipe: refresh THIS session's detail and
+    /// run one sequential window recovery + queued-state reconciliation.
+    /// Global list/machine resync belongs to `HubSession`'s global SSE pipe.
     private func recoverFromGap() {
-        router.requestFullResync()
-        if sessionStore.detail(for: sessionId) == nil {
-            let store = sessionStore
-            let id = sessionId
-            Task { try? await store.loadSessionDetail(id) }
-        }
+        let store = sessionStore
+        let id = sessionId
+        Task { try? await store.loadSessionDetail(id) }
         if let controller = windowController {
-            // Web fires the window recovery (`recoverWindowAfterGapResume`)
-            // and the queued-state reconciliation as two concurrent post-gap
-            // steps; the queued reconciliation's drain joins the recovery's
-            // run (or replaces it when it started first).
             Task {
                 await controller.recoverAfterGapResume()
-            }
-            Task {
-                do {
-                    try await controller.reconcileQueuedState()
-                } catch {
-                    // The reconcile's REST round trip failed — the tail sync
-                    // inside it already ran/flagged; nothing more to do.
-                }
+                try? await controller.reconcileQueuedState(syncFirst: false)
             }
         }
     }

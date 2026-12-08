@@ -304,6 +304,7 @@ final class SessionListModel {
     /// Active public shares in this namespace (web `useSessionShares`); rows
     /// carry a "Shared" mark. Nil in tests that do not exercise shares.
     private let loadShares: (() async throws -> [SessionShare])?
+    private let isLiveConnected: () -> Bool
     private(set) var sharedSessionIds: Set<String> = []
 
     /// Not persisted: a new home / hub starts with all sessions.
@@ -355,7 +356,8 @@ final class SessionListModel {
                     limit: min(100, max(50, sessionIds.count))
                 )
             },
-            loadShares: { try await api.sessionShares() }
+            loadShares: { try await api.sessionShares() },
+            isLiveConnected: { [weak session] in session?.connectionState == .connected }
         )
     }
 
@@ -370,7 +372,8 @@ final class SessionListModel {
         hubUrl: String,
         drafts: (any ChatDrafts)? = nil,
         contentSearch: ((String, [String]) async throws -> SessionContentSearchResponse)? = nil,
-        loadShares: (() async throws -> [SessionShare])? = nil
+        loadShares: (() async throws -> [SessionShare])? = nil,
+        isLiveConnected: @escaping () -> Bool = { false }
     ) {
         self.sessionStore = sessionStore
         self.machineStore = machineStore
@@ -381,6 +384,7 @@ final class SessionListModel {
         self.drafts = drafts
         self.contentSearch = contentSearch
         self.loadShares = loadShares
+        self.isLiveConnected = isLiveConnected
     }
 
     // MARK: - Derived state
@@ -815,6 +819,14 @@ final class SessionListModel {
     }
 
     /// Pull-to-refresh / initial load. Coalesces concurrent calls.
+    /// Returning from a pushed chat unfreezes the live snapshot immediately;
+    /// skip the redundant REST refresh when global SSE stayed connected and
+    /// kept `sessionStore`/`machineStore`/`lastSeenStore` up to date.
+    func refreshIfNeededOnReturn() async {
+        guard !hasRefreshedOnce || isOffline || !isLiveConnected() else { return }
+        await refresh()
+    }
+
     func refresh() async {
         guard !isRefreshing else { return }
         hasAttemptedRefresh = true

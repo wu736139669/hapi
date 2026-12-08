@@ -595,7 +595,9 @@ final class ChatModel {
         interactor.onDirectSendsChanged = { [weak self] in
             self?.scheduleRecompute()
         }
-        interactor.activate()
+        // `ChatSession.start()` owns the initial tail sync + queued-state
+        // reconciliation so chat open does not fire two back-to-back GET /messages.
+        interactor.activate(syncOnActivate: false)
         interactor.loadGoal()
         dictation.onEvent = { [weak self] event in
             guard let self else { return }

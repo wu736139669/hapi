@@ -843,8 +843,10 @@ public actor MessageWindowController {
     /// stamp invoked rows like `messages-consumed`, drop deleted candidates.
     /// The window's gap recovery (``recoverAfterGapResume()``) is a separate
     /// step the session layer runs first (web wires the two the same way).
-    public func reconcileQueuedState() async throws {
-        await syncTail(ensureAfterCurrent: true)
+    public func reconcileQueuedState(syncFirst: Bool = true) async throws {
+        if syncFirst {
+            await syncTail(ensureAfterCurrent: true)
+        }
         let candidateLocalIds = queuedReconcileCandidateLocalIds()
         guard !candidateLocalIds.isEmpty else { return }
         var queuedLocalIds: [String] = []

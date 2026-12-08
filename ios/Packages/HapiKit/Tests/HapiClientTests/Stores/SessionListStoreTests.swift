@@ -98,6 +98,21 @@ struct SessionListStoreTests {
         #expect(await performer.requests.count == 1)
     }
 
+    @Test func concurrentLoadSessionDetailSharesOneRequest() async throws {
+        let (performer, store) = try makeStore()
+        await performer.enqueue(json: try sessionResponseJSON(storeSession("s1")))
+        await performer.setDelay(nanoseconds: 50_000_000)
+
+        async let first = store.loadSessionDetail("s1")
+        async let second = store.loadSessionDetail("s1")
+        let s1 = try await first
+        let s2 = try await second
+
+        #expect(s1.id == "s1")
+        #expect(s2.id == "s1")
+        #expect(await performer.requests.count == 1)
+    }
+
     @Test func staleRefreshCannotUndoNewerUserInput() async throws {
         let (performer, store) = try makeStore()
         let snapshot = try sessionsResponseJSON(

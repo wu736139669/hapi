@@ -223,10 +223,9 @@ struct SessionListView: View {
             .onAppear {
                 frozenSnapshot = nil
                 if hasAppeared {
-                    // Returning from a chat: the list was frozen for performance;
-                    // force a fresh REST reconciliation so read/status changes do
-                    // not wait for the next SSE edge.
-                    Task { await model.refresh() }
+                    // Returning from a chat unfreezes the live stores; only
+                    // hit REST when global SSE is not live or initial load failed.
+                    Task { await model.refreshIfNeededOnReturn() }
                 } else {
                     hasAppeared = true
                 }

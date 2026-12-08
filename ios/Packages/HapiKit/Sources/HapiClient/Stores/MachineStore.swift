@@ -44,6 +44,7 @@ public final class MachineStore: MachineListStoring {
     @ObservationIgnored private var refreshQueued = false
     @ObservationIgnored private var refreshGeneration = 0
     @ObservationIgnored private var lastAppliedRefresh = 0
+    @ObservationIgnored private var activeRefreshTask: Task<Void, Error>?
 
     public init(
         api: APIClient,
@@ -65,6 +66,20 @@ public final class MachineStore: MachineListStoring {
     }
 
     public func refresh() async throws {
+        if let activeRefreshTask {
+            try await activeRefreshTask.value
+            return
+        }
+        let task = Task { @MainActor [weak self] in
+            guard let self else { return }
+            try await self.performRefresh()
+        }
+        activeRefreshTask = task
+        defer { activeRefreshTask = nil }
+        try await task.value
+    }
+
+    private func performRefresh() async throws {
         refreshGeneration += 1
         let generation = refreshGeneration
         let list = try await api.listMachines()

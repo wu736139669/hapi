@@ -29,6 +29,19 @@ struct MachineStoreTests {
         #expect(store.machines.map(\.id) == ["m2", "m1"])
     }
 
+    @Test func concurrentRefreshesShareOneRequest() async throws {
+        let (performer, store) = try makeStore()
+        await performer.enqueue(json: try machinesResponseJSON(storeMachine("m1")))
+        await performer.setDelay(nanoseconds: 50_000_000)
+
+        async let first: Void = store.refresh()
+        async let second: Void = store.refresh()
+        try await first
+        try await second
+
+        #expect(await performer.requests.count == 1)
+    }
+
     @Test func fullMachinePayloadUpsertsInPlaceAndAppendsNewOnes() async throws {
         let (performer, store) = try makeStore()
         await performer.enqueue(json: try machinesResponseJSON(storeMachine("m1"), storeMachine("m2")))
