@@ -12769,6 +12769,23 @@
         }
       }
     },
+    "Uploading %lld%%" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Загрузка %lld%%"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "上传中 %lld%%"
+          }
+        }
+      }
+    },
     "Uploading…" : {
       "extractionState" : "manual",
       "localizations" : {

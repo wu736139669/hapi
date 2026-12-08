@@ -44,6 +44,63 @@ extension APIClient {
         )
     }
 
+    /// `POST /api/sessions/:id/uploads` — initialize a chunked upload session.
+    public func initChunkedUpload(
+        sessionId: String,
+        filename: String,
+        size: Int,
+        mimeType: String
+    ) async throws -> InitChunkedUploadResponse {
+        try await request(
+            .post,
+            "/api/sessions/\(encodePathComponent(sessionId))/uploads",
+            body: InitChunkedUploadRequest(
+                filename: filename,
+                size: size,
+                mimeType: mimeType
+            )
+        )
+    }
+
+    /// `POST /api/sessions/:id/uploads/:uploadId/chunk?index=N` — raw binary chunk.
+    public func uploadFileChunk(
+        sessionId: String,
+        uploadId: String,
+        index: Int,
+        data: Data
+    ) async throws -> UploadChunkResponse {
+        try await request(
+            .post,
+            "/api/sessions/\(encodePathComponent(sessionId))/uploads/\(encodePathComponent(uploadId))/chunk",
+            query: [URLQueryItem(name: "index", value: String(index))],
+            rawBody: data,
+            contentType: "application/octet-stream"
+        )
+    }
+
+    /// `POST /api/sessions/:id/uploads/:uploadId/finalize` — assemble uploaded chunks.
+    public func finalizeChunkedUpload(
+        sessionId: String,
+        uploadId: String
+    ) async throws -> UploadFileResponse {
+        try await request(
+            .post,
+            "/api/sessions/\(encodePathComponent(sessionId))/uploads/\(encodePathComponent(uploadId))/finalize"
+        )
+    }
+
+    /// `POST /api/sessions/:id/uploads/:uploadId/abort` — best-effort cleanup for cancelled/failed chunked upload.
+    @discardableResult
+    public func abortChunkedUpload(
+        sessionId: String,
+        uploadId: String
+    ) async throws -> AbortChunkedUploadResponse {
+        try await request(
+            .post,
+            "/api/sessions/\(encodePathComponent(sessionId))/uploads/\(encodePathComponent(uploadId))/abort"
+        )
+    }
+
     /// `POST /api/sessions/:id/upload/delete` — removes a pending upload.
     public func deleteUpload(sessionId: String, path: String) async throws -> DeleteUploadResponse {
         struct DeleteUploadRequest: Encodable {

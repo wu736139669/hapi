@@ -63,9 +63,14 @@ final class GeneratedMediaLoader {
         }
     }
 
+    /// Max decoded pixel dimension for cached generated images (crisp at 3x on
+    /// inline 360 pt cards and zoomable viewer while avoiding 4K/12MP RAM spikes).
+    private static let maxDecodedImageDimension = 1600
+
     init(fetch: @escaping Fetch) {
         self.fetch = fetch
-        images.countLimit = 40
+        images.countLimit = 24
+        images.totalCostLimit = 48 * 1024 * 1024
         files.countLimit = 8
         files.totalCostLimit = 100 * 1024 * 1024
     }
@@ -74,10 +79,18 @@ final class GeneratedMediaLoader {
         if let cached = images.object(forKey: imageId as NSString) { return cached }
         if let task = imageTasks[imageId] { return try await task.value }
         let fetch = fetch
+        let maxDimension = Self.maxDecodedImageDimension
         let task = Task {
             let payload = try await fetch(imageId)
             return try await Task.detached(priority: .utility) {
-                guard let image = UIImage(data: payload.data)?.preparingForDisplay() else {
+                let decoded: UIImage?
+                if let cgImage = AttachmentPreparer.decodeDownsampled(payload.data, maxDimension: maxDimension) {
+                    decoded = UIImage(cgImage: cgImage, scale: 1, orientation: .up).preparingForDisplay()
+                        ?? UIImage(cgImage: cgImage, scale: 1, orientation: .up)
+                } else {
+                    decoded = UIImage(data: payload.data)?.preparingForDisplay()
+                }
+                guard let image = decoded else {
                     throw CocoaError(.fileReadCorruptFile)
                 }
                 return image
@@ -86,7 +99,9 @@ final class GeneratedMediaLoader {
         imageTasks[imageId] = task
         defer { imageTasks[imageId] = nil }
         let image = try await task.value
-        images.setObject(image, forKey: imageId as NSString)
+        let cost = image.cgImage.map { $0.bytesPerRow * $0.height }
+            ?? Int(image.size.width * image.size.height * image.scale * image.scale * 4)
+        images.setObject(image, forKey: imageId as NSString, cost: max(1, cost))
         return image
     }
 

@@ -15,10 +15,13 @@ final class ScratchlistAttachmentLoader {
     private let cache = NSCache<NSString, UIImage>()
     private var inFlight: [String: Task<UIImage?, Never>] = [:]
 
+    private static let maxDecodedImageDimension = 1600
+
     init(api: APIClient, sessionId: String) {
         self.api = api
         self.sessionId = sessionId
-        cache.countLimit = 60
+        cache.countLimit = 40
+        cache.totalCostLimit = 32 * 1024 * 1024
     }
 
     func image(for attachmentId: String) async -> UIImage? {
@@ -30,6 +33,7 @@ final class ScratchlistAttachmentLoader {
         }
         let api = api
         let sessionId = sessionId
+        let maxDimension = Self.maxDecodedImageDimension
         let task = Task<UIImage?, Never> {
             guard let payload = try? await api.scratchlistAttachment(
                 sessionId: sessionId,
@@ -37,13 +41,20 @@ final class ScratchlistAttachmentLoader {
             ) else {
                 return nil
             }
-            return UIImage(data: payload.data)
+            return await Task.detached(priority: .utility) {
+                if let cgImage = AttachmentPreparer.decodeDownsampled(payload.data, maxDimension: maxDimension) {
+                    return UIImage(cgImage: cgImage, scale: 1, orientation: .up)
+                }
+                return UIImage(data: payload.data)
+            }.value
         }
         inFlight[attachmentId] = task
         let image = await task.value
         inFlight[attachmentId] = nil
         if let image {
-            cache.setObject(image, forKey: attachmentId as NSString)
+            let cost = image.cgImage.map { $0.bytesPerRow * $0.height }
+                ?? Int(image.size.width * image.size.height * image.scale * image.scale * 4)
+            cache.setObject(image, forKey: attachmentId as NSString, cost: max(1, cost))
         }
         return image
     }

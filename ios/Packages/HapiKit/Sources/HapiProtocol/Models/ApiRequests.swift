@@ -304,3 +304,16 @@ public struct UploadFileRequest: Codable, Equatable, Sendable {
         self.mimeType = mimeType
     }
 }
+
+/// Body of `POST /api/sessions/:id/uploads` (chunked upload init).
+public struct InitChunkedUploadRequest: Codable, Equatable, Sendable {
+    public var filename: String
+    public var size: Int
+    public var mimeType: String
+
+    public init(filename: String, size: Int, mimeType: String) {
+        self.filename = filename
+        self.size = size
+        self.mimeType = mimeType
+    }
+}

@@ -914,6 +914,9 @@ private struct ComposerAttachmentChipView: View {
     private var statusLine: String {
         switch attachment.status {
         case .uploading:
+            if let progress = attachment.progress, progress > 0, progress < 1 {
+                return String(format: String(localized: "Uploading %lld%%"), Int64((progress * 100).rounded()))
+            }
             return String(localized: "Uploading…")
         case .failed:
             return String(localized: "Failed — tap to retry")

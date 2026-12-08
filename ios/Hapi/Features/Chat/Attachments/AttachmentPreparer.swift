@@ -65,6 +65,15 @@ enum AttachmentPreparer {
             return await prepareVideoFile(url: fileURL, filename: filename, mimeType: mimeType, statedSize: statedSize)
         }
 
+        // Large non-image files (PDFs, archives, non-transcoded video) stage
+        // directly to a private temp file on disk so chunked upload streams
+        // 4 MB slices without loading up to 50 MB into RAM.
+        if !AttachmentPolicy.isImageMime(mimeType),
+           let statedSize,
+           statedSize > AttachmentPolicy.chunkedUploadThresholdBytes {
+            return stageFileOnDisk(url: fileURL, filename: filename, mimeType: mimeType, statedSize: statedSize)
+        }
+
         let cap = AttachmentPolicy.readCap(forMimeType: mimeType)
         guard let read = readUpTo(cap: cap, url: fileURL) else {
             return .unreadable(filename: filename)
@@ -180,14 +189,17 @@ enum AttachmentPreparer {
                 .appendingPathComponent("hapi-src-\(UUID().uuidString).\(ext.isEmpty ? "mp4" : ext)")
             defer { try? FileManager.default.removeItem(at: tempURL) }
             if (try? original.write(to: tempURL, options: .atomic)) != nil,
-               let compressed = await compressVideo(at: tempURL),
-               compressed.count < original.count || original.count > AttachmentPolicy.maxUploadBytes {
-                return .ready(PreparedAttachment(
-                    filename: AttachmentPolicy.compressedVideoFilename(filename),
-                    mimeType: "video/mp4",
-                    bytes: compressed,
-                    previewBytes: nil
-                ))
+               let compressed = await compressVideoToFile(at: tempURL) {
+                if compressed.sizeBytes < original.count || original.count > AttachmentPolicy.maxUploadBytes {
+                    return .ready(PreparedAttachment(
+                        filename: AttachmentPolicy.compressedVideoFilename(filename),
+                        mimeType: "video/mp4",
+                        fileURL: compressed.url,
+                        sizeBytes: compressed.sizeBytes,
+                        previewBytes: nil
+                    ))
+                }
+                try? FileManager.default.removeItem(at: compressed.url)
             }
             if original.count <= AttachmentPolicy.maxUploadBytes {
                 return .ready(PreparedAttachment(
@@ -201,34 +213,76 @@ enum AttachmentPreparer {
         }
     }
 
-    /// Transcode a picked video file on disk to compact H.264 MP4 before reading
-    /// bytes into memory; falls back to the original if it is already smaller
-    /// and fits the 50 MB wire cap.
+    /// Transcode a picked video file on disk to compact H.264 MP4 and keep the
+    /// result staged on disk for chunked streaming upload; falls back to the
+    /// original if it is already smaller and fits the 50 MB wire cap.
     private static func prepareVideoFile(
         url: URL,
         filename: String,
         mimeType: String,
         statedSize: Int?
     ) async -> PrepareResult {
-        if let compressed = await compressVideo(at: url),
-           statedSize == nil || compressed.count < statedSize! || statedSize! > AttachmentPolicy.maxUploadBytes {
-            return .ready(PreparedAttachment(
-                filename: AttachmentPolicy.compressedVideoFilename(filename),
-                mimeType: "video/mp4",
-                bytes: compressed,
-                previewBytes: nil
-            ))
+        if let compressed = await compressVideoToFile(at: url) {
+            if statedSize == nil || compressed.sizeBytes < statedSize! || statedSize! > AttachmentPolicy.maxUploadBytes {
+                return .ready(PreparedAttachment(
+                    filename: AttachmentPolicy.compressedVideoFilename(filename),
+                    mimeType: "video/mp4",
+                    fileURL: compressed.url,
+                    sizeBytes: compressed.sizeBytes,
+                    previewBytes: nil
+                ))
+            }
+            try? FileManager.default.removeItem(at: compressed.url)
         }
-        guard let read = readUpTo(cap: AttachmentPolicy.maxUploadBytes, url: url) else {
+        return stageFileOnDisk(url: url, filename: filename, mimeType: mimeType, statedSize: statedSize)
+    }
+
+    /// Streams a security-scoped file into a private temporary file (up to the
+    /// 50 MB wire cap) so chunked uploads never load the full file into RAM.
+    private static func stageFileOnDisk(
+        url: URL,
+        filename: String,
+        mimeType: String,
+        statedSize: Int?
+    ) -> PrepareResult {
+        let cap = AttachmentPolicy.maxUploadBytes
+        let ext = (filename as NSString).pathExtension
+        let stagedURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("hapi-upload-\(UUID().uuidString)\(ext.isEmpty ? "" : ".\(ext)")")
+        guard let reader = try? FileHandle(forReadingFrom: url) else {
             return .unreadable(filename: filename)
         }
-        if read.overflowed {
-            return .tooLarge(filename: filename, sizeBytes: statedSize ?? AttachmentPolicy.maxUploadBytes)
+        defer { try? reader.close() }
+        FileManager.default.createFile(atPath: stagedURL.path, contents: nil)
+        guard let writer = try? FileHandle(forWritingTo: stagedURL) else {
+            try? FileManager.default.removeItem(at: stagedURL)
+            return .unreadable(filename: filename)
+        }
+        var total = 0
+        do {
+            while true {
+                guard let chunk = try reader.read(upToCount: 256 * 1024), !chunk.isEmpty else {
+                    break
+                }
+                total += chunk.count
+                if total > cap {
+                    try? writer.close()
+                    try? FileManager.default.removeItem(at: stagedURL)
+                    return .tooLarge(filename: filename, sizeBytes: statedSize ?? total)
+                }
+                try writer.write(contentsOf: chunk)
+            }
+            try writer.close()
+        } catch {
+            try? writer.close()
+            try? FileManager.default.removeItem(at: stagedURL)
+            return .unreadable(filename: filename)
         }
         return .ready(PreparedAttachment(
             filename: filename,
             mimeType: mimeType,
-            bytes: read.bytes,
+            fileURL: stagedURL,
+            sizeBytes: total,
             previewBytes: nil
         ))
     }
@@ -236,7 +290,8 @@ enum AttachmentPreparer {
     /// Hardware-accelerated H.264 MP4 transcoding via `AVAssetExportSession`.
     /// Tries 720p first for high compression ratio with crisp screen/video text,
     /// stepping down to MediumQuality if the clip is still over 50 MB.
-    private static func compressVideo(at sourceURL: URL) async -> Data? {
+    /// Caller owns the returned temporary file URL.
+    private static func compressVideoToFile(at sourceURL: URL) async -> (url: URL, sizeBytes: Int)? {
         let asset = AVURLAsset(url: sourceURL)
         let presets = [AVAssetExportPreset1280x720, AVAssetExportPresetMediumQuality]
 
@@ -246,7 +301,6 @@ enum AttachmentPreparer {
             }
             let outputURL = FileManager.default.temporaryDirectory
                 .appendingPathComponent("hapi-video-\(UUID().uuidString).mp4")
-            defer { try? FileManager.default.removeItem(at: outputURL) }
 
             session.shouldOptimizeForNetworkUse = true
             let exported: Bool
@@ -269,15 +323,14 @@ enum AttachmentPreparer {
                 exported = legacySession.status == .completed
             }
 
-            guard exported else { continue }
-            guard let size = (try? outputURL.resourceValues(forKeys: [.fileSizeKey]))?.fileSize,
+            guard exported,
+                  let size = (try? outputURL.resourceValues(forKeys: [.fileSizeKey]))?.fileSize,
                   size > 0,
                   size <= AttachmentPolicy.maxUploadBytes else {
+                try? FileManager.default.removeItem(at: outputURL)
                 continue
             }
-            if let data = try? Data(contentsOf: outputURL) {
-                return data
-            }
+            return (url: outputURL, sizeBytes: size)
         }
         return nil
     }

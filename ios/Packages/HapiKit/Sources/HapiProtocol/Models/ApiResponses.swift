@@ -559,11 +559,72 @@ public struct UploadFileResponse: Codable, Equatable, Sendable {
     public var success: Bool
     public var path: String?
     public var error: String?
+    public var code: String?
 
-    public init(success: Bool, path: String? = nil, error: String? = nil) {
+    public init(success: Bool, path: String? = nil, error: String? = nil, code: String? = nil) {
         self.success = success
         self.path = path
         self.error = error
+        self.code = code
+    }
+}
+
+/// Body of `POST /api/sessions/:id/uploads`.
+public struct InitChunkedUploadResponse: Codable, Equatable, Sendable {
+    public var success: Bool
+    public var uploadId: String?
+    public var chunkSize: Int?
+    public var maxUploadBytes: Int?
+    public var error: String?
+    public var code: String?
+
+    public init(
+        success: Bool,
+        uploadId: String? = nil,
+        chunkSize: Int? = nil,
+        maxUploadBytes: Int? = nil,
+        error: String? = nil,
+        code: String? = nil
+    ) {
+        self.success = success
+        self.uploadId = uploadId
+        self.chunkSize = chunkSize
+        self.maxUploadBytes = maxUploadBytes
+        self.error = error
+        self.code = code
+    }
+}
+
+/// Body of `POST /api/sessions/:id/uploads/:uploadId/chunk`.
+public struct UploadChunkResponse: Codable, Equatable, Sendable {
+    public var success: Bool
+    public var receivedBytes: Int?
+    public var error: String?
+    public var code: String?
+
+    public init(
+        success: Bool,
+        receivedBytes: Int? = nil,
+        error: String? = nil,
+        code: String? = nil
+    ) {
+        self.success = success
+        self.receivedBytes = receivedBytes
+        self.error = error
+        self.code = code
+    }
+}
+
+/// Body of `POST /api/sessions/:id/uploads/:uploadId/abort`.
+public struct AbortChunkedUploadResponse: Codable, Equatable, Sendable {
+    public var success: Bool
+    public var error: String?
+    public var code: String?
+
+    public init(success: Bool, error: String? = nil, code: String? = nil) {
+        self.success = success
+        self.error = error
+        self.code = code
     }
 }
 

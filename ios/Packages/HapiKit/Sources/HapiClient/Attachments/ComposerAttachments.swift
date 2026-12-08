@@ -7,15 +7,17 @@ import Observation
 /// tests feed these directly. Mirror of the Android `PreparedAttachment`.
 public struct PreparedAttachment: Sendable {
     public let id: String
-    /// Display/upload filename (extension rewritten to `.jpg` when compressed).
+    /// Display/upload filename (extension rewritten to `.jpg` / `.mp4` when compressed).
     public let filename: String
     public let mimeType: String
-    /// The exact bytes that will upload (post-compression when applicable).
+    /// In-memory upload bytes (empty when ``fileURL`` carries a disk-staged file).
     public let bytes: Data
+    /// Optional owned temporary file on disk for streaming large uploads in chunks.
+    public let fileURL: URL?
+    /// Total byte count of the upload payload (whether in memory or on disk).
+    public let sizeBytes: Int
     /// Small JPEG thumbnail for the chip + wire `previewUrl`; nil for non-images.
     public let previewBytes: Data?
-
-    public var sizeBytes: Int { bytes.count }
 
     public init(
         id: String = "att-\(UUID().uuidString)",
@@ -28,6 +30,25 @@ public struct PreparedAttachment: Sendable {
         self.filename = filename
         self.mimeType = mimeType
         self.bytes = bytes
+        self.fileURL = nil
+        self.sizeBytes = bytes.count
+        self.previewBytes = previewBytes
+    }
+
+    public init(
+        id: String = "att-\(UUID().uuidString)",
+        filename: String,
+        mimeType: String,
+        fileURL: URL,
+        sizeBytes: Int,
+        previewBytes: Data? = nil
+    ) {
+        self.id = id
+        self.filename = filename
+        self.mimeType = mimeType
+        self.bytes = Data()
+        self.fileURL = fileURL
+        self.sizeBytes = sizeBytes
         self.previewBytes = previewBytes
     }
 }
@@ -48,6 +69,8 @@ public struct ComposerAttachmentUI: Equatable, Sendable, Identifiable {
     /// JPEG thumbnail bytes for image picks; nil renders a file glyph.
     public let previewBytes: Data?
     public let status: ComposerAttachmentStatus
+    /// Optional upload progress in `0...1` while chunked upload is in flight.
+    public let progress: Double?
     /// Upload failure detail, never the request body or file contents.
     public let errorMessage: String?
 
@@ -58,6 +81,7 @@ public struct ComposerAttachmentUI: Equatable, Sendable, Identifiable {
         sizeBytes: Int,
         previewBytes: Data?,
         status: ComposerAttachmentStatus,
+        progress: Double? = nil,
         errorMessage: String? = nil
     ) {
         self.id = id
@@ -66,10 +90,15 @@ public struct ComposerAttachmentUI: Equatable, Sendable, Identifiable {
         self.sizeBytes = sizeBytes
         self.previewBytes = previewBytes
         self.status = status
+        self.progress = progress
         self.errorMessage = errorMessage
     }
 
-    func with(status: ComposerAttachmentStatus, errorMessage: String? = nil) -> ComposerAttachmentUI {
+    func with(
+        status: ComposerAttachmentStatus,
+        progress: Double? = nil,
+        errorMessage: String? = nil
+    ) -> ComposerAttachmentUI {
         ComposerAttachmentUI(
             id: id,
             filename: filename,
@@ -77,6 +106,7 @@ public struct ComposerAttachmentUI: Equatable, Sendable, Identifiable {
             sizeBytes: sizeBytes,
             previewBytes: previewBytes,
             status: status,
+            progress: progress,
             errorMessage: errorMessage
         )
     }
@@ -94,12 +124,76 @@ public protocol AttachmentUploading: Sendable {
         mimeType: String
     ) async throws -> UploadFileResponse
 
+    /// `POST /api/sessions/:id/uploads` — initialize a chunked upload.
+    func initChunkedUpload(
+        sessionId: String,
+        filename: String,
+        size: Int,
+        mimeType: String
+    ) async throws -> InitChunkedUploadResponse
+
+    /// `POST /api/sessions/:id/uploads/:uploadId/chunk?index=N` — binary chunk.
+    func uploadFileChunk(
+        sessionId: String,
+        uploadId: String,
+        index: Int,
+        data: Data
+    ) async throws -> UploadChunkResponse
+
+    /// `POST /api/sessions/:id/uploads/:uploadId/finalize` — assemble chunks.
+    func finalizeChunkedUpload(
+        sessionId: String,
+        uploadId: String
+    ) async throws -> UploadFileResponse
+
+    /// `POST /api/sessions/:id/uploads/:uploadId/abort` — best-effort cleanup.
+    @discardableResult
+    func abortChunkedUpload(
+        sessionId: String,
+        uploadId: String
+    ) async throws -> AbortChunkedUploadResponse
+
     /// `POST /api/sessions/:id/upload/delete`.
     @discardableResult
     func deleteUpload(sessionId: String, path: String) async throws -> DeleteUploadResponse
 
     func uploadScratchlistAttachment(sessionId: String, filename: String, data: Data, mimeType: String) async throws -> ScratchlistUploadResponse
     func deleteScratchlistAttachment(sessionId: String, attachmentId: String) async throws
+}
+
+public extension AttachmentUploading {
+    func initChunkedUpload(
+        sessionId: String,
+        filename: String,
+        size: Int,
+        mimeType: String
+    ) async throws -> InitChunkedUploadResponse {
+        throw APIError(status: 501, code: "rpc_target_missing")
+    }
+
+    func uploadFileChunk(
+        sessionId: String,
+        uploadId: String,
+        index: Int,
+        data: Data
+    ) async throws -> UploadChunkResponse {
+        throw APIError(status: 501, code: "rpc_target_missing")
+    }
+
+    func finalizeChunkedUpload(
+        sessionId: String,
+        uploadId: String
+    ) async throws -> UploadFileResponse {
+        throw APIError(status: 501, code: "rpc_target_missing")
+    }
+
+    @discardableResult
+    func abortChunkedUpload(
+        sessionId: String,
+        uploadId: String
+    ) async throws -> AbortChunkedUploadResponse {
+        AbortChunkedUploadResponse(success: true)
+    }
 }
 
 extension APIClient: AttachmentUploading {}
@@ -144,7 +238,7 @@ public final class ComposerAttachments {
         /// Hub upload path once Ready.
         var path: String?
         /// Retained until consumption/removal for retries and session-ID migration.
-        var bytes: Data?
+        var payload: AttachmentPayloadSource?
         var scratchlist: ScratchlistAttachment?
         var uploadsToScratchlist = false
     }
@@ -153,17 +247,24 @@ public final class ComposerAttachments {
 
     private let api: any AttachmentUploading
     private var sessionId: String
+    private let chunkedThresholdBytes: Int
     /// Nonisolated shadow of the Ready chips' hub paths, so `deinit` (which
     /// cannot touch main-actor state) can schedule the orphan cleanup.
     private let uploadedPaths = UploadedPathBox<OwnedUpload>()
     private let ownedScratchlistIds = UploadedPathBox<OwnedUpload>()
+    private let ownedStagingFiles = UploadedPathBox<URL>()
     @ObservationIgnored var resumeInactiveSession: (@MainActor (String) async throws -> String)?
     @ObservationIgnored private var recoveryTask: Task<String, Error>?
     private var sessionRevision = 0
 
-    public init(api: any AttachmentUploading, sessionId: String) {
+    public init(
+        api: any AttachmentUploading,
+        sessionId: String,
+        chunkedThresholdBytes: Int = AttachmentPolicy.chunkedUploadThresholdBytes
+    ) {
         self.api = api
         self.sessionId = sessionId
+        self.chunkedThresholdBytes = chunkedThresholdBytes
     }
 
     deinit {
@@ -174,6 +275,7 @@ public final class ComposerAttachments {
         let paths = uploadedPaths.drain()
         Self.deleteDetached(api: api, uploads: paths)
         Self.deleteScratchlistDetached(api: api, uploads: ownedScratchlistIds.drain())
+        Self.removeStagingFilesDetached(ownedStagingFiles.drain())
     }
 
     // MARK: - Read surface
@@ -220,7 +322,7 @@ public final class ComposerAttachments {
             guard !entries.contains(where: { $0.scratchlist?.id == attachment.id }) else { continue }
             let ui = ComposerAttachmentUI(id: "restored-\(UUID().uuidString)", filename: attachment.filename,
                 mimeType: attachment.mimeType, sizeBytes: attachment.size, previewBytes: nil, status: .ready)
-            entries.append(Entry(ui: ui, path: nil, bytes: nil, scratchlist: attachment))
+            entries.append(Entry(ui: ui, path: nil, payload: nil, scratchlist: attachment))
         }
     }
 
@@ -255,36 +357,46 @@ public final class ComposerAttachments {
             previewBytes: prepared.previewBytes,
             status: .uploading
         )
-        entries.append(Entry(ui: ui, path: nil, bytes: prepared.bytes, uploadsToScratchlist: toScratchlist))
-        if toScratchlist {
-            uploadScratchlist(id: prepared.id, filename: prepared.filename, mimeType: prepared.mimeType, bytes: prepared.bytes)
+        let payload: AttachmentPayloadSource
+        if let fileURL = prepared.fileURL {
+            payload = .file(fileURL, sizeBytes: prepared.sizeBytes)
+            ownedStagingFiles.set(id: prepared.id, path: fileURL)
         } else {
-            upload(id: prepared.id, filename: prepared.filename, mimeType: prepared.mimeType, bytes: prepared.bytes)
+            payload = .memory(prepared.bytes)
+        }
+        entries.append(Entry(ui: ui, path: nil, payload: payload, uploadsToScratchlist: toScratchlist))
+        if toScratchlist {
+            uploadScratchlist(id: prepared.id, filename: prepared.filename, mimeType: prepared.mimeType, payload: payload)
+        } else {
+            upload(id: prepared.id, filename: prepared.filename, mimeType: prepared.mimeType, payload: payload)
         }
     }
 
-    /// Failed chip tap: re-fire the upload with the retained bytes.
+    /// Failed chip tap: re-fire the upload with the retained payload.
     public func retry(_ id: String) {
         guard let index = entries.firstIndex(where: { $0.ui.id == id }),
               entries[index].ui.status == .failed,
-              let bytes = entries[index].bytes else {
+              let payload = entries[index].payload else {
             return
         }
         let ui = entries[index].ui
         if entries[index].uploadsToScratchlist {
             entries[index].ui = ui.with(status: .uploading)
-            uploadScratchlist(id: id, filename: ui.filename, mimeType: ui.mimeType, bytes: bytes)
+            uploadScratchlist(id: id, filename: ui.filename, mimeType: ui.mimeType, payload: payload)
             return
         }
-        entries[index] = Entry(ui: ui.with(status: .uploading), path: nil, bytes: bytes)
-        upload(id: id, filename: ui.filename, mimeType: ui.mimeType, bytes: bytes)
+        entries[index] = Entry(ui: ui.with(status: .uploading), path: nil, payload: payload)
+        upload(id: id, filename: ui.filename, mimeType: ui.mimeType, payload: payload)
     }
 
     /// Drop a chip. An already-uploaded file is deleted best-effort; an
-    /// in-flight upload deletes its result on completion (see `upload`).
+    /// in-flight upload aborts/deletes its result on completion (see `upload`).
     public func remove(_ id: String) {
         guard let index = entries.firstIndex(where: { $0.ui.id == id }) else { return }
         let removed = entries.remove(at: index)
+        if let fileURL = ownedStagingFiles.remove(id: id) {
+            Self.removeStagingFilesDetached([fileURL])
+        }
         if let owned = ownedScratchlistIds.remove(id: id) {
             Self.deleteScratchlistDetached(api: api, uploads: [owned])
         }
@@ -313,6 +425,9 @@ public final class ComposerAttachments {
         for entry in taken {
             // The paths now belong to the sent message — never delete them.
             uploadedPaths.forget(id: entry.ui.id)
+            if let fileURL = ownedStagingFiles.remove(id: entry.ui.id) {
+                Self.removeStagingFilesDetached([fileURL])
+            }
         }
         return taken.map { entry in
             AttachmentMetadata(
@@ -336,16 +451,18 @@ public final class ComposerAttachments {
         let paths = uploadedPaths.drain()
         Self.deleteDetached(api: api, uploads: paths)
         Self.deleteScratchlistDetached(api: api, uploads: ownedScratchlistIds.drain())
+        Self.removeStagingFilesDetached(ownedStagingFiles.drain())
     }
 
     // MARK: - Internals
 
-    private func uploadScratchlist(id: String, filename: String, mimeType: String, bytes: Data) {
+    private func uploadScratchlist(id: String, filename: String, mimeType: String, payload: AttachmentPayloadSource) {
         let sessionId = sessionId
         Task {
             let attachment: ScratchlistAttachment?
             var errorMessage: String?
             do {
+                let bytes = try await payload.readAll()
                 let result = try await api.uploadScratchlistAttachment(sessionId: sessionId, filename: filename, data: bytes, mimeType: mimeType)
                 attachment = result.success ? result.attachment : nil
                 if attachment == nil {
@@ -362,7 +479,10 @@ public final class ComposerAttachments {
             entries[index].ui = entries[index].ui.with(status: attachment == nil ? .failed : .ready, errorMessage: errorMessage)
             entries[index].scratchlist = attachment
             if let attachment {
-                entries[index].bytes = nil
+                entries[index].payload = nil
+                if let fileURL = ownedStagingFiles.remove(id: id) {
+                    Self.removeStagingFilesDetached([fileURL])
+                }
                 ownedScratchlistIds.set(id: id, path: OwnedUpload(sessionId: sessionId, path: attachment.id))
             }
         }
@@ -385,13 +505,13 @@ public final class ComposerAttachments {
         sessionId = target
         for index in entries.indices where entries[index].path != nil {
             let entry = entries[index]
-            guard let bytes = entry.bytes else { continue }
+            guard let payload = entry.payload else { continue }
             if let owned = uploadedPaths.remove(id: entry.ui.id) {
                 Self.deleteDetached(api: api, uploads: [owned])
             }
             entries[index].path = nil
             entries[index].ui = entry.ui.with(status: .uploading)
-            upload(id: entry.ui.id, filename: entry.ui.filename, mimeType: entry.ui.mimeType, bytes: bytes)
+            upload(id: entry.ui.id, filename: entry.ui.filename, mimeType: entry.ui.mimeType, payload: payload)
         }
     }
 
@@ -409,7 +529,7 @@ public final class ComposerAttachments {
         return try await task.value
     }
 
-    private func upload(id: String, filename: String, mimeType: String, bytes: Data) {
+    private func upload(id: String, filename: String, mimeType: String, payload: AttachmentPayloadSource) {
         // Keep the tray alive until completion so removal/deallocation never
         // leaves a successful in-flight upload without orphan cleanup.
         Task {
@@ -417,22 +537,58 @@ public final class ComposerAttachments {
             let revision = sessionRevision
             var path: String?
             var errorMessage: String?
+            var cancelledMidStream = false
             do {
                 let response: UploadFileResponse
-                do {
-                    response = try await api.uploadFile(sessionId: target, filename: filename, data: bytes, mimeType: mimeType)
-                } catch let error as APIError where error.status == 409 && error.code == "session_inactive" && resumeInactiveSession != nil {
-                    target = try await recoverSession(from: target, revision: revision)
-                    // Removal while /resume was in flight must not upload or
-                    // resurrect the cancelled chip.
-                    guard entries.contains(where: { $0.ui.id == id }) else { return }
-                    response = try await api.uploadFile(sessionId: target, filename: filename, data: bytes, mimeType: mimeType)
+                if payload.sizeBytes > chunkedThresholdBytes {
+                    switch try await uploadChunked(
+                        id: id,
+                        target: &target,
+                        revision: revision,
+                        filename: filename,
+                        mimeType: mimeType,
+                        payload: payload
+                    ) {
+                    case .completed(let result):
+                        response = result
+                    case .fallbackToSingleShot:
+                        response = try await uploadSingleShot(
+                            id: id,
+                            target: &target,
+                            revision: revision,
+                            filename: filename,
+                            mimeType: mimeType,
+                            payload: payload
+                        )
+                    case .cancelled:
+                        cancelledMidStream = true
+                        response = UploadFileResponse(success: false)
+                    }
+                } else {
+                    response = try await uploadSingleShot(
+                        id: id,
+                        target: &target,
+                        revision: revision,
+                        filename: filename,
+                        mimeType: mimeType,
+                        payload: payload
+                    )
                 }
-                path = response.success ? response.path : nil
-                if path?.isEmpty == true { path = nil }
-                if path == nil { errorMessage = response.error ?? "Invalid upload response" }
+                if !cancelledMidStream {
+                    path = response.success ? response.path : nil
+                    if path?.isEmpty == true { path = nil }
+                    if path == nil { errorMessage = response.error ?? "Invalid upload response" }
+                }
             } catch {
                 errorMessage = error.localizedDescription
+            }
+
+            if cancelledMidStream {
+                // Session may have rotated mid-upload; restart on the new session if the chip is still present.
+                if target != sessionId, entries.contains(where: { $0.ui.id == id }) {
+                    upload(id: id, filename: filename, mimeType: mimeType, payload: payload)
+                }
+                return
             }
 
             // Another pick may have rotated the ID while this request was
@@ -440,7 +596,7 @@ public final class ComposerAttachments {
             if target != sessionId {
                 if let path { Self.deleteDetached(api: api, uploads: [OwnedUpload(sessionId: target, path: path)]) }
                 if entries.contains(where: { $0.ui.id == id }) {
-                    upload(id: id, filename: filename, mimeType: mimeType, bytes: bytes)
+                    upload(id: id, filename: filename, mimeType: mimeType, payload: payload)
                 }
                 return
             }
@@ -449,6 +605,131 @@ public final class ComposerAttachments {
                 _ = try? await api.deleteUpload(sessionId: target, path: path)
             }
         }
+    }
+
+    private enum ChunkedOutcome {
+        case completed(UploadFileResponse)
+        case fallbackToSingleShot
+        case cancelled
+    }
+
+    private func uploadSingleShot(
+        id: String,
+        target: inout String,
+        revision: Int,
+        filename: String,
+        mimeType: String,
+        payload: AttachmentPayloadSource
+    ) async throws -> UploadFileResponse {
+        let bytes = try await payload.readAll()
+        do {
+            return try await api.uploadFile(sessionId: target, filename: filename, data: bytes, mimeType: mimeType)
+        } catch let error as APIError where error.status == 409 && error.code == "session_inactive" && resumeInactiveSession != nil {
+            target = try await recoverSession(from: target, revision: revision)
+            guard entries.contains(where: { $0.ui.id == id }) else {
+                return UploadFileResponse(success: false, error: "Cancelled")
+            }
+            return try await api.uploadFile(sessionId: target, filename: filename, data: bytes, mimeType: mimeType)
+        }
+    }
+
+    private func uploadChunked(
+        id: String,
+        target: inout String,
+        revision: Int,
+        filename: String,
+        mimeType: String,
+        payload: AttachmentPayloadSource
+    ) async throws -> ChunkedOutcome {
+        let size = payload.sizeBytes
+        let initResponse: InitChunkedUploadResponse
+        do {
+            do {
+                initResponse = try await api.initChunkedUpload(
+                    sessionId: target,
+                    filename: filename,
+                    size: size,
+                    mimeType: mimeType
+                )
+            } catch let error as APIError where error.status == 409 && error.code == "session_inactive" && resumeInactiveSession != nil {
+                target = try await recoverSession(from: target, revision: revision)
+                guard entries.contains(where: { $0.ui.id == id }) else { return .cancelled }
+                initResponse = try await api.initChunkedUpload(
+                    sessionId: target,
+                    filename: filename,
+                    size: size,
+                    mimeType: mimeType
+                )
+            }
+        } catch let error as APIError where Self.isChunkedUnsupported(error) {
+            return .fallbackToSingleShot
+        }
+
+        guard initResponse.success, let uploadId = initResponse.uploadId, !uploadId.isEmpty else {
+            return .completed(UploadFileResponse(
+                success: false,
+                error: initResponse.error ?? "Failed to initialize upload",
+                code: initResponse.code
+            ))
+        }
+
+        let chunkSize = min(
+            max(initResponse.chunkSize ?? AttachmentPolicy.defaultUploadChunkBytes, 1),
+            AttachmentPolicy.maxUploadChunkBytes
+        )
+        let totalChunks = max(1, (size + chunkSize - 1) / chunkSize)
+        var uploadedBytes = 0
+
+        do {
+            for chunkIndex in 0..<totalChunks {
+                guard entries.contains(where: { $0.ui.id == id }), target == sessionId else {
+                    _ = try? await api.abortChunkedUpload(sessionId: target, uploadId: uploadId)
+                    return .cancelled
+                }
+                let offset = chunkIndex * chunkSize
+                let length = min(chunkSize, size - offset)
+                let slice = try await payload.readSlice(offset: offset, length: length)
+                let chunkResponse = try await api.uploadFileChunk(
+                    sessionId: target,
+                    uploadId: uploadId,
+                    index: chunkIndex,
+                    data: slice
+                )
+                guard chunkResponse.success else {
+                    _ = try? await api.abortChunkedUpload(sessionId: target, uploadId: uploadId)
+                    return .completed(UploadFileResponse(
+                        success: false,
+                        error: chunkResponse.error ?? "Failed to upload chunk",
+                        code: chunkResponse.code
+                    ))
+                }
+                uploadedBytes += slice.count
+                let fraction = min(0.99, Double(uploadedBytes) / Double(size))
+                updateUploadProgress(id: id, progress: fraction)
+            }
+
+            guard entries.contains(where: { $0.ui.id == id }), target == sessionId else {
+                _ = try? await api.abortChunkedUpload(sessionId: target, uploadId: uploadId)
+                return .cancelled
+            }
+            let finalized = try await api.finalizeChunkedUpload(sessionId: target, uploadId: uploadId)
+            return .completed(finalized)
+        } catch {
+            _ = try? await api.abortChunkedUpload(sessionId: target, uploadId: uploadId)
+            throw error
+        }
+    }
+
+    private func updateUploadProgress(id: String, progress: Double) {
+        guard let index = entries.firstIndex(where: { $0.ui.id == id }),
+              entries[index].ui.status == .uploading else {
+            return
+        }
+        entries[index].ui = entries[index].ui.with(status: .uploading, progress: progress)
+    }
+
+    private static func isChunkedUnsupported(_ error: APIError) -> Bool {
+        error.status == 404 || error.status == 501 || error.code == "rpc_target_missing"
     }
 
     /// Applies the upload outcome to the chip; false when the chip is gone.
@@ -461,8 +742,8 @@ public final class ComposerAttachments {
             entries[index].path = path
             uploadedPaths.set(id: id, path: OwnedUpload(sessionId: sessionId, path: path))
         } else {
-            let bytes = entries[index].bytes
-            entries[index] = Entry(ui: entries[index].ui.with(status: .failed, errorMessage: errorMessage), path: nil, bytes: bytes)
+            let payload = entries[index].payload
+            entries[index] = Entry(ui: entries[index].ui.with(status: .failed, errorMessage: errorMessage), path: nil, payload: payload)
         }
         return true
     }
@@ -478,6 +759,54 @@ public final class ComposerAttachments {
             for upload in uploads {
                 _ = try? await api.deleteUpload(sessionId: upload.sessionId, path: upload.path)
             }
+        }
+    }
+
+    private nonisolated static func removeStagingFilesDetached(_ urls: [URL]) {
+        guard !urls.isEmpty else { return }
+        Task.detached(priority: .utility) {
+            for url in urls {
+                try? FileManager.default.removeItem(at: url)
+            }
+        }
+    }
+}
+
+private enum AttachmentPayloadSource: Sendable {
+    case memory(Data)
+    case file(URL, sizeBytes: Int)
+
+    var sizeBytes: Int {
+        switch self {
+        case .memory(let data): return data.count
+        case .file(_, let size): return size
+        }
+    }
+
+    func readAll() async throws -> Data {
+        switch self {
+        case .memory(let data):
+            return data
+        case .file(let url, _):
+            return try await Task.detached(priority: .utility) {
+                try Data(contentsOf: url, options: .mappedIfSafe)
+            }.value
+        }
+    }
+
+    func readSlice(offset: Int, length: Int) async throws -> Data {
+        switch self {
+        case .memory(let data):
+            let start = min(offset, data.count)
+            let end = min(start + length, data.count)
+            return data.subdata(in: start..<end)
+        case .file(let url, _):
+            return try await Task.detached(priority: .utility) {
+                let handle = try FileHandle(forReadingFrom: url)
+                defer { try? handle.close() }
+                try handle.seek(toOffset: UInt64(offset))
+                return try handle.read(upToCount: length) ?? Data()
+            }.value
         }
     }
 }

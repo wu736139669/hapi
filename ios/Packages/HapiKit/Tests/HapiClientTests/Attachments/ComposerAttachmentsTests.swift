@@ -22,11 +22,15 @@ private actor UploadRoutingPerformer: HTTPPerforming {
     struct Exchange: Sendable {
         let method: String
         let path: String
+        let query: String?
         let body: String?
+        let rawBody: Data?
     }
 
     private(set) var exchanges: [Exchange] = []
     private var uploadResults: [(status: Int, json: String)] = []
+    private var chunkedInitResult: (status: Int, json: String)?
+    private var chunkSizeForInit = 4
     private var uploadTransportError: URLError.Code?
     private var uploadsGated = false
     private var gateWaiters: [CheckedContinuation<Void, Never>] = []
@@ -34,6 +38,14 @@ private actor UploadRoutingPerformer: HTTPPerforming {
     /// One-shot upload responses, consumed FIFO; empty ⇒ derived success.
     func scriptUpload(status: Int = 200, json: String) {
         uploadResults.append((status, json))
+    }
+
+    func scriptChunkedInit(status: Int = 200, json: String) {
+        chunkedInitResult = (status, json)
+    }
+
+    func setChunkSize(_ size: Int) {
+        chunkSizeForInit = size
     }
 
     func failNextUpload(_ code: URLError.Code) {
@@ -67,12 +79,29 @@ private actor UploadRoutingPerformer: HTTPPerforming {
         exchanges.append(Exchange(
             method: request.httpMethod ?? "GET",
             path: path,
-            body: request.httpBody.map { String(decoding: $0, as: UTF8.self) }
+            query: request.url?.query,
+            body: request.httpBody.map { String(decoding: $0, as: UTF8.self) },
+            rawBody: request.httpBody
         ))
 
         var status = 200
         let json: String
         if path.hasSuffix("/upload/delete") {
+            json = #"{"success":true}"#
+        } else if path.hasSuffix("/uploads") {
+            if let scripted = chunkedInitResult {
+                chunkedInitResult = nil
+                status = scripted.status
+                json = scripted.json
+            } else {
+                json = "{\"success\":true,\"uploadId\":\"up-1\",\"chunkSize\":\(chunkSizeForInit)}"
+            }
+        } else if path.contains("/uploads/") && path.hasSuffix("/chunk") {
+            let received = request.httpBody?.count ?? 0
+            json = "{\"success\":true,\"receivedBytes\":\(received)}"
+        } else if path.contains("/uploads/") && path.hasSuffix("/finalize") {
+            json = #"{"success":true,"path":"/uploads/chunked.mp4"}"#
+        } else if path.contains("/uploads/") && path.hasSuffix("/abort") {
             json = #"{"success":true}"#
         } else if path.hasSuffix("/upload") {
             if let code = uploadTransportError {
@@ -121,7 +150,7 @@ private struct TrayHarness {
     let performer: UploadRoutingPerformer
     let tray: ComposerAttachments
 
-    init() throws {
+    init(chunkedThresholdBytes: Int = AttachmentPolicy.chunkedUploadThresholdBytes) throws {
         let performer = UploadRoutingPerformer()
         self.performer = performer
         let baseURL = try #require(URL(string: testHubURLString))
@@ -138,7 +167,11 @@ private struct TrayHarness {
             now: { testNow }
         )
         let api = APIClient(baseURL: baseURL, authManager: auth, performer: performer)
-        tray = ComposerAttachments(api: api, sessionId: attachSessionID)
+        tray = ComposerAttachments(
+            api: api,
+            sessionId: attachSessionID,
+            chunkedThresholdBytes: chunkedThresholdBytes
+        )
     }
 }
 
@@ -381,5 +414,67 @@ struct ComposerAttachmentsTests {
                 #"{"path":"/uploads/b.jpg"}"#,
             ])
         })
+    }
+
+    @Test func chunkedUploadStreamsDiskFileInBinaryChunksAndCleansStagingFile() async throws {
+        let harness = try TrayHarness(chunkedThresholdBytes: 5)
+        await harness.performer.setChunkSize(4)
+
+        let stagedURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("hapi-test-chunk-\(UUID().uuidString).mp4")
+        let payload = Data("0123456789".utf8)
+        try payload.write(to: stagedURL)
+        defer { try? FileManager.default.removeItem(at: stagedURL) }
+
+        harness.tray.add(PreparedAttachment(
+            id: "vid-1",
+            filename: "clip.mp4",
+            mimeType: "video/mp4",
+            fileURL: stagedURL,
+            sizeBytes: payload.count,
+            previewBytes: nil
+        ))
+
+        #expect(await eventually {
+            harness.tray.items.first?.status == .ready
+        })
+
+        let exchanges = await harness.performer.exchanges
+        let chunkExchanges = exchanges.filter { $0.path.hasSuffix("/chunk") }
+        #expect(chunkExchanges.count == 3)
+        #expect(chunkExchanges.map(\.query) == ["index=0", "index=1", "index=2"])
+        let reassembled = chunkExchanges.reduce(into: Data()) { acc, ex in
+            if let raw = ex.rawBody { acc.append(raw) }
+        }
+        #expect(reassembled == payload)
+        #expect(await harness.performer.count(pathSuffix: "/finalize") == 1)
+        #expect(await harness.performer.count(pathSuffix: "/upload") == 0)
+
+        let consumed = try #require(harness.tray.consume())
+        #expect(consumed.first?.path == "/uploads/chunked.mp4")
+        #expect(consumed.first?.size == payload.count)
+        #expect(await eventually { !FileManager.default.fileExists(atPath: stagedURL.path) })
+    }
+
+    @Test func chunkedUploadFallsBackToSingleShotWhenUnsupported() async throws {
+        let harness = try TrayHarness(chunkedThresholdBytes: 4)
+        await harness.performer.scriptChunkedInit(
+            status: 503,
+            json: #"{"success":false,"error":"No handler","code":"rpc_target_missing"}"#
+        )
+
+        harness.tray.add(PreparedAttachment(
+            id: "big-1",
+            filename: "clip.mp4",
+            mimeType: "video/mp4",
+            bytes: Data("0123456789".utf8),
+            previewBytes: nil
+        ))
+
+        #expect(await eventually {
+            harness.tray.items.first?.status == .ready
+        })
+        #expect(await harness.performer.count(pathSuffix: "/uploads") == 1)
+        #expect(await harness.performer.count(pathSuffix: "/upload") == 1)
     }
 }

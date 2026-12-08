@@ -17,6 +17,16 @@ public enum AttachmentPolicy {
     /// Hub upload ceiling (decoded bytes) — `MAX_UPLOAD_BYTES` on the web.
     public static let maxUploadBytes = 50 * 1024 * 1024
 
+    /// Payloads larger than this stream through the hub's chunked upload API
+    /// (`/uploads` → `/chunk` → `/finalize`) instead of a single base64 JSON POST.
+    public static let chunkedUploadThresholdBytes = 2 * 1024 * 1024
+
+    /// Default chunk size when the hub does not specify one (`DEFAULT_UPLOAD_CHUNK_BYTES`).
+    public static let defaultUploadChunkBytes = 4 * 1024 * 1024
+
+    /// Hard per-chunk ceiling enforced by the hub (`UPLOAD_CHUNK_MAX_BYTES`).
+    public static let maxUploadChunkBytes = 8 * 1024 * 1024
+
     /// Static raster images larger than this are candidates for visually
     /// lossless JPEG compression (0 = try all non-empty static images;
     /// preparer keeps the original whenever JPEG is not smaller).

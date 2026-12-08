@@ -12,6 +12,30 @@ import UIKit
 /// Mobile-authored previews are ≤ 512 px JPEGs, but web-authored ones embed
 /// the full original (up to 5 MB), so the decode downsamples to 512 px and
 /// runs off the main actor.
+/// Shared bounded decoded-thumbnail cache for user-bubble image attachments so
+/// recycled transcript cells render immediately without flashing a placeholder.
+@MainActor
+final class AttachmentPreviewCache {
+    static let shared = AttachmentPreviewCache()
+
+    private let cache = NSCache<NSString, UIImage>()
+
+    private init() {
+        cache.countLimit = 80
+        cache.totalCostLimit = 30 * 1024 * 1024
+    }
+
+    func image(forKey key: String) -> UIImage? {
+        cache.object(forKey: key as NSString)
+    }
+
+    func store(_ image: UIImage, forKey key: String) {
+        let cost = image.cgImage.map { $0.bytesPerRow * $0.height }
+            ?? Int(image.size.width * image.size.height * image.scale * image.scale * 4)
+        cache.setObject(image, forKey: key as NSString, cost: max(1, cost))
+    }
+}
+
 struct AttachmentPreviewView: View {
     let attachment: AttachmentMetadata
 
@@ -25,8 +49,23 @@ struct AttachmentPreviewView: View {
         case unavailable
     }
 
-    @State private var phase: Phase = .loading
+    @State private var phase: Phase
     @State private var imageOpen = false
+
+    init(attachment: AttachmentMetadata) {
+        self.attachment = attachment
+        if attachment.mimeType.hasPrefix("image/"),
+           let previewUrl = attachment.previewUrl,
+           let cached = AttachmentPreviewCache.shared.image(forKey: Self.cacheKey(id: attachment.id, previewUrl: previewUrl)) {
+            _phase = State(initialValue: .ready(cached))
+        } else {
+            _phase = State(initialValue: .loading)
+        }
+    }
+
+    private static func cacheKey(id: String, previewUrl: String) -> String {
+        id.isEmpty ? "preview-\(previewUrl.hashValue)" : "\(id)#\(previewUrl.count)"
+    }
 
     var body: some View {
         Group {
@@ -72,10 +111,17 @@ struct AttachmentPreviewView: View {
             phase = .unavailable
             return
         }
+        let key = Self.cacheKey(id: attachment.id, previewUrl: previewUrl)
+        if let cached = AttachmentPreviewCache.shared.image(forKey: key) {
+            phase = .ready(cached)
+            return
+        }
         // Nonisolated async helper — runs off the main actor.
         let decoded = await Self.decodeImage(previewUrl: previewUrl)
         if let decoded {
-            phase = .ready(UIImage(cgImage: decoded, scale: 1, orientation: .up))
+            let image = UIImage(cgImage: decoded, scale: 1, orientation: .up)
+            AttachmentPreviewCache.shared.store(image, forKey: key)
+            phase = .ready(image)
         } else {
             phase = .unavailable
         }
