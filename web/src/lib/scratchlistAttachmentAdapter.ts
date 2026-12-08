@@ -7,6 +7,7 @@ import {
 import type { ApiClient } from '@/api/client'
 import { getRestoredUploadMetadata } from '@/lib/composer-attachment-drafts'
 import { isImageMimeType } from '@/lib/fileAttachments'
+import { compressImageForUpload } from '@/lib/imageCompression'
 import { randomId } from '@/lib/randomId'
 
 const MAX_PREVIEW_BYTES = 5 * 1024 * 1024
@@ -113,22 +114,27 @@ export function createScratchlistAttachmentAdapter(
             }
 
             const id = randomId()
+            let uploadFile = file
+            let uploadContentType = contentType
 
             yield {
                 id,
                 type: 'file',
-                name: file.name,
-                contentType,
-                file,
+                name: uploadFile.name,
+                contentType: uploadContentType,
+                file: uploadFile,
                 status: { type: 'running', reason: 'uploading', progress: 0 }
             }
 
             try {
+                uploadFile = await compressImageForUpload(file)
+                uploadContentType = uploadFile.type || 'application/octet-stream'
+
                 if (cancelledAttachmentIds.has(id)) {
                     return
                 }
 
-                const content = await fileToBase64(file)
+                const content = await fileToBase64(uploadFile)
                 if (cancelledAttachmentIds.has(id)) {
                     return
                 }
@@ -136,17 +142,17 @@ export function createScratchlistAttachmentAdapter(
                 yield {
                     id,
                     type: 'file',
-                    name: file.name,
-                    contentType,
-                    file,
+                    name: uploadFile.name,
+                    contentType: uploadContentType,
+                    file: uploadFile,
                     status: { type: 'running', reason: 'uploading', progress: 50 }
                 }
 
                 const result = await api.uploadScratchlistAttachment(
                     sessionId,
-                    file.name,
+                    uploadFile.name,
                     content,
-                    contentType
+                    uploadContentType
                 )
                 if (cancelledAttachmentIds.has(id)) {
                     if (result.success && result.attachment) {
@@ -159,9 +165,9 @@ export function createScratchlistAttachmentAdapter(
                     yield {
                         id,
                         type: 'file',
-                        name: file.name,
-                        contentType,
-                        file,
+                        name: uploadFile.name,
+                        contentType: uploadContentType,
+                        file: uploadFile,
                         status: { type: 'incomplete', reason: 'error' },
                         retryable: isRetryableUploadError(result.code),
                     } as PendingScratchlistAttachment
@@ -169,9 +175,9 @@ export function createScratchlistAttachmentAdapter(
                 }
 
                 let previewUrl: string | undefined
-                if (isImageMimeType(contentType) && file.size <= MAX_PREVIEW_BYTES) {
+                if (isImageMimeType(uploadContentType) && uploadFile.size <= MAX_PREVIEW_BYTES) {
                     try {
-                        previewUrl = await fileToDataUrl(file)
+                        previewUrl = await fileToDataUrl(uploadFile)
                     } catch {
                         // Preview generation is optional after the upload has succeeded.
                     }
@@ -185,9 +191,9 @@ export function createScratchlistAttachmentAdapter(
                 yield {
                     id,
                     type: 'file',
-                    name: file.name,
-                    contentType,
-                    file,
+                    name: uploadFile.name,
+                    contentType: uploadContentType,
+                    file: uploadFile,
                     status: { type: 'requires-action', reason: 'composer-send' },
                     path: result.attachment.path,
                     hubAttachment: result.attachment,
@@ -197,9 +203,9 @@ export function createScratchlistAttachmentAdapter(
                 yield {
                     id,
                     type: 'file',
-                    name: file.name,
-                    contentType,
-                    file,
+                    name: uploadFile.name,
+                    contentType: uploadContentType,
+                    file: uploadFile,
                     status: { type: 'incomplete', reason: 'error' },
                     retryable: isRetryableUploadError(error),
                 } as PendingScratchlistAttachment

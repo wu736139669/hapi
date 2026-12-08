@@ -11,22 +11,25 @@ struct AttachmentPolicyTests {
 
     // MARK: - plan(forMimeType:sizeBytes:)
 
-    @Test func smallFilesOfAnyTypeKeepTheirOriginalBytes() {
-        #expect(AttachmentPolicy.plan(forMimeType: "image/jpeg", sizeBytes: 3 * mb) == .keepOriginal)
+    @Test func nonImageFilesUnderTheCapKeepTheirOriginalBytes() {
         #expect(AttachmentPolicy.plan(forMimeType: "application/pdf", sizeBytes: 20 * mb) == .keepOriginal)
         #expect(AttachmentPolicy.plan(forMimeType: "text/plain", sizeBytes: 10) == .keepOriginal)
+        #expect(AttachmentPolicy.plan(forMimeType: "image/svg+xml", sizeBytes: 1 * mb) == .keepOriginal)
     }
 
-    @Test func imagesOverThe4MBThresholdAreCompressed() {
-        #expect(AttachmentPolicy.plan(forMimeType: "image/jpeg", sizeBytes: 5 * mb) == .compressImage)
+    @Test func staticRasterImagesAreCompressedRegardlessOfSize() {
+        #expect(AttachmentPolicy.plan(forMimeType: "image/jpeg", sizeBytes: 3 * mb) == .compressImage)
+        #expect(AttachmentPolicy.plan(forMimeType: "image/png", sizeBytes: 200 * 1024) == .compressImage)
         #expect(AttachmentPolicy.plan(forMimeType: "image/png", sizeBytes: 12 * mb) == .compressImage)
-        #expect(AttachmentPolicy.plan(forMimeType: "image/webp", sizeBytes: 4 * mb + 1) == .compressImage)
+        #expect(AttachmentPolicy.plan(forMimeType: "image/webp", sizeBytes: 1) == .compressImage)
+        #expect(AttachmentPolicy.plan(forMimeType: "image/bmp", sizeBytes: 512) == .compressImage)
         // Case-insensitive mime match.
         #expect(AttachmentPolicy.plan(forMimeType: "image/JPEG", sizeBytes: 5 * mb) == .compressImage)
     }
 
-    @Test func imagesAtExactlyTheThresholdStayOriginal() {
-        #expect(AttachmentPolicy.plan(forMimeType: "image/jpeg", sizeBytes: 4 * mb) == .keepOriginal)
+    @Test func emptyImagesStayOriginal() {
+        #expect(AttachmentPolicy.plan(forMimeType: "image/jpeg", sizeBytes: 0) == .keepOriginal)
+        #expect(AttachmentPolicy.plan(forMimeType: "image/png", sizeBytes: 0) == .keepOriginal)
     }
 
     @Test func oversizedRecompressibleImagesAreStillCompressedNotRejected() {

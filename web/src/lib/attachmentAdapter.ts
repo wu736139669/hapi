@@ -3,6 +3,7 @@ import type { ApiClient } from '@/api/client'
 import type { AttachmentMetadata } from '@/types/api'
 import { isImageMimeType } from '@/lib/fileAttachments'
 import { randomId } from '@/lib/randomId'
+import { compressImageForUpload } from '@/lib/imageCompression'
 import { createImageThumbnailDataUrl } from '@/lib/imageThumbnail'
 import { getRestoredUploadMetadata } from '@/lib/composer-attachment-drafts'
 import type { AttachmentDraftHandoff } from '@/lib/composer-draft-transfer'
@@ -69,22 +70,30 @@ export function createAttachmentAdapter(
             }
 
             const id = restored?.id ?? randomId()
-            const contentType = file.type || 'application/octet-stream'
+            let uploadFile = file
+            let contentType = file.type || 'application/octet-stream'
 
             try {
+                uploadFile = await compressImageForUpload(file, { maxBytes: MAX_UPLOAD_BYTES })
+                contentType = uploadFile.type || 'application/octet-stream'
+
+                if (cancelledAttachmentIds.has(id)) {
+                    return
+                }
+
                 let previewUrl: string | undefined
                 if (isImageMimeType(contentType)) {
-                    // Small thumbnail only: the original travels to the hub as a
-                    // separate cached attachment, never inside the message JSON.
-                    previewUrl = await createImageThumbnailDataUrl(file) ?? undefined
+                    // Small thumbnail only: the full-resolution image travels to the hub
+                    // as a separate cached attachment, never inside the message JSON.
+                    previewUrl = await createImageThumbnailDataUrl(uploadFile) ?? undefined
                 }
 
                 yield {
                     id,
                     type: 'file',
-                    name: file.name,
+                    name: uploadFile.name,
                     contentType,
-                    file,
+                    file: uploadFile,
                     status: { type: 'running', reason: 'uploading', progress: 0 },
                     previewUrl
                 } as PendingUploadAttachment
@@ -93,13 +102,13 @@ export function createAttachmentAdapter(
                     return
                 }
 
-                if (file.size > MAX_UPLOAD_BYTES) {
+                if (uploadFile.size > MAX_UPLOAD_BYTES) {
                     yield {
                         id,
                         type: 'file',
-                        name: file.name,
+                        name: uploadFile.name,
                         contentType,
-                        file,
+                        file: uploadFile,
                         status: { type: 'incomplete', reason: 'error' },
                         retryable: false,
                     } as PendingUploadAttachment
@@ -113,7 +122,7 @@ export function createAttachmentAdapter(
                 if (uploadSessionId !== sessionId && onSessionResolved) {
                     await onSessionResolved(uploadSessionId, {
                         id,
-                        file,
+                        file: uploadFile,
                         previewUrl,
                         isCancelled: () => cancelledAttachmentIds.has(id),
                     })
@@ -123,8 +132,7 @@ export function createAttachmentAdapter(
                     return
                 }
 
-                // Upload the original bytes; the wire preview stays a thumbnail.
-                const content = await fileToBase64(file)
+                const content = await fileToBase64(uploadFile)
 
                 if (cancelledAttachmentIds.has(id)) {
                     return
@@ -133,14 +141,14 @@ export function createAttachmentAdapter(
                 yield {
                     id,
                     type: 'file',
-                    name: file.name,
+                    name: uploadFile.name,
                     contentType,
-                    file,
+                    file: uploadFile,
                     status: { type: 'running', reason: 'uploading', progress: 50 },
                     previewUrl
                 } as PendingUploadAttachment
 
-                const result = await api.uploadFile(uploadSessionId, file.name, content, contentType, id)
+                const result = await api.uploadFile(uploadSessionId, uploadFile.name, content, contentType, id)
                 if (cancelledAttachmentIds.has(id)) {
                     if (result.success && result.path) {
                         await deleteUpload(result.path, uploadSessionId, id)
@@ -152,9 +160,9 @@ export function createAttachmentAdapter(
                     yield {
                         id,
                         type: 'file',
-                        name: file.name,
+                        name: uploadFile.name,
                         contentType,
-                        file,
+                        file: uploadFile,
                         status: { type: 'incomplete', reason: 'error' },
                         retryable: true,
                     } as PendingUploadAttachment
@@ -164,9 +172,9 @@ export function createAttachmentAdapter(
                 yield {
                     id,
                     type: 'file',
-                    name: file.name,
+                    name: uploadFile.name,
                     contentType,
-                    file,
+                    file: uploadFile,
                     status: { type: 'requires-action', reason: 'composer-send' },
                     path: result.path,
                     previewUrl,
@@ -178,9 +186,9 @@ export function createAttachmentAdapter(
                 yield {
                     id,
                     type: 'file',
-                    name: file.name,
+                    name: uploadFile.name,
                     contentType,
-                    file,
+                    file: uploadFile,
                     status: { type: 'incomplete', reason: 'error' },
                     retryable: true,
                 } as PendingUploadAttachment

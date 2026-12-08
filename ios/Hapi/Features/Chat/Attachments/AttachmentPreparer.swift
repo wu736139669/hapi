@@ -22,10 +22,11 @@ enum PrepareResult {
 /// thumbnailing honors EXIF orientation), JPEG re-encode, and thumbnail
 /// generation. Port of the Android `AttachmentPreparer`.
 ///
-/// Compression stance (differs from web, which uploads originals): images
-/// over `AttachmentPolicy.imageCompressThresholdBytes` are downscaled to
-/// `AttachmentPolicy.maxImageDimension` px JPEG — phone photos are 5–15 MB
-/// of mostly-wasted agent context on mobile data. Non-image files always
+/// Compression stance (matches web & Android): static raster images are
+/// re-encoded at full original resolution as high-quality JPEG
+/// (`AttachmentPolicy.compressJPEGQuality`, alpha flattened onto white) and
+/// replaced only when the encoded JPEG is strictly smaller (or when the
+/// original exceeds 50 MB). Non-image files, animated GIFs, and SVGs always
 /// keep their original bytes; anything still over 50 MB is rejected.
 ///
 /// Every function is `nonisolated` (enum statics) and the entry points are
@@ -146,7 +147,8 @@ enum AttachmentPreparer {
             ))
 
         case .compressImage:
-            if let compressed = recompress(original) {
+            if let compressed = recompress(original),
+               compressed.count < original.count || original.count > AttachmentPolicy.maxUploadBytes {
                 return .ready(PreparedAttachment(
                     filename: AttachmentPolicy.compressedFilename(filename),
                     mimeType: "image/jpeg",
@@ -154,8 +156,8 @@ enum AttachmentPreparer {
                     previewBytes: thumbnail(compressed)
                 ))
             }
-            // Undecodable: fall back to the original when it fits the wire
-            // cap, reject otherwise (Android parity).
+            // Undecodable or already smaller than our JPEG re-encode: keep the
+            // original when it fits the wire cap, reject otherwise (Android parity).
             if original.count <= AttachmentPolicy.maxUploadBytes {
                 return .ready(PreparedAttachment(
                     filename: filename,
@@ -168,18 +170,15 @@ enum AttachmentPreparer {
         }
     }
 
-    /// Downscale to ≤ `maxImageDimension` px JPEG, or nil when undecodable /
-    /// still too big.
+    /// Re-encode at full original resolution as high-quality JPEG (alpha
+    /// flattened onto white), or nil when undecodable / still over the cap.
     private static func recompress(_ original: Data) -> Data? {
-        guard let encoded = encodeScaledJPEG(
+        guard let encoded = encodeFullResolutionJPEG(
             original,
-            maxDimension: AttachmentPolicy.maxImageDimension,
             quality: AttachmentPolicy.compressJPEGQuality
         ) else {
             return nil
         }
-        // Belt-and-braces: a 2048 px JPEG is always far under 50 MB, but the
-        // wire cap is a hard contract.
         return encoded.count <= AttachmentPolicy.maxUploadBytes ? encoded : nil
     }
 
@@ -194,6 +193,34 @@ enum AttachmentPreparer {
     }
 
     // MARK: - ImageIO
+
+    /// Decode at full original pixel dimensions (EXIF orientation applied),
+    /// flatten any alpha onto opaque white, and JPEG-encode.
+    static func encodeFullResolutionJPEG(_ source: Data, quality: Double) -> Data? {
+        guard let imageSource = CGImageSourceCreateWithData(source as CFData, nil),
+              CGImageSourceGetCount(imageSource) > 0 else {
+            return nil
+        }
+        let decoded: CGImage?
+        if let properties = CGImageSourceCopyPropertiesAtIndex(imageSource, 0, nil) as? [CFString: Any],
+           let width = properties[kCGImagePropertyPixelWidth] as? Int,
+           let height = properties[kCGImagePropertyPixelHeight] as? Int,
+           width > 0, height > 0 {
+            let options: [CFString: Any] = [
+                kCGImageSourceCreateThumbnailFromImageAlways: true,
+                kCGImageSourceCreateThumbnailWithTransform: true,
+                kCGImageSourceThumbnailMaxPixelSize: max(width, height),
+            ]
+            decoded = CGImageSourceCreateThumbnailAtIndex(imageSource, 0, options as CFDictionary)
+                ?? CGImageSourceCreateImageAtIndex(imageSource, 0, nil)
+        } else {
+            decoded = CGImageSourceCreateImageAtIndex(imageSource, 0, nil)
+        }
+        guard let cgImage = decoded else {
+            return nil
+        }
+        return encodeJPEG(flattenOntoWhite(cgImage), quality: quality)
+    }
 
     /// Decode + downscale (longest edge ≤ `maxDimension`, EXIF orientation
     /// applied) + JPEG-encode. Nil when the bytes are not a decodable image.
@@ -214,6 +241,40 @@ enum AttachmentPreparer {
         ) else {
             return nil
         }
+        return encodeJPEG(flattenOntoWhite(scaled), quality: quality)
+    }
+
+    private static func hasAlpha(_ image: CGImage) -> Bool {
+        switch image.alphaInfo {
+        case .none, .noneSkipFirst, .noneSkipLast:
+            return false
+        default:
+            return true
+        }
+    }
+
+    private static func flattenOntoWhite(_ image: CGImage) -> CGImage {
+        guard hasAlpha(image) else { return image }
+        let colorSpace = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+        let bitmapInfo = CGImageAlphaInfo.noneSkipLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
+        guard let context = CGContext(
+            data: nil,
+            width: image.width,
+            height: image.height,
+            bitsPerComponent: 8,
+            bytesPerRow: 0,
+            space: colorSpace,
+            bitmapInfo: bitmapInfo
+        ) else {
+            return image
+        }
+        context.setFillColor(red: 1, green: 1, blue: 1, alpha: 1)
+        context.fill(CGRect(x: 0, y: 0, width: image.width, height: image.height))
+        context.draw(image, in: CGRect(x: 0, y: 0, width: image.width, height: image.height))
+        return context.makeImage() ?? image
+    }
+
+    private static func encodeJPEG(_ image: CGImage, quality: Double) -> Data? {
         let out = NSMutableData()
         guard let destination = CGImageDestinationCreateWithData(
             out as CFMutableData,
@@ -226,7 +287,7 @@ enum AttachmentPreparer {
         let encodeOptions: [CFString: Any] = [
             kCGImageDestinationLossyCompressionQuality: quality,
         ]
-        CGImageDestinationAddImage(destination, scaled, encodeOptions as CFDictionary)
+        CGImageDestinationAddImage(destination, image, encodeOptions as CFDictionary)
         guard CGImageDestinationFinalize(destination) else { return nil }
         return out as Data
     }

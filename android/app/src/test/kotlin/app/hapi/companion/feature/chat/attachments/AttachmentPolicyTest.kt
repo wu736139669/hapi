@@ -14,24 +14,27 @@ class AttachmentPolicyTest {
     // ------------------------------------------------------------- planFor --
 
     @Test
-    fun `small files of any type keep their original bytes`() {
-        assertEquals(Plan.KeepOriginal, AttachmentPolicy.planFor("image/jpeg", 3 * MB))
+    fun `non-image files under the cap keep their original bytes`() {
         assertEquals(Plan.KeepOriginal, AttachmentPolicy.planFor("application/pdf", 20 * MB))
         assertEquals(Plan.KeepOriginal, AttachmentPolicy.planFor("text/plain", 10))
+        assertEquals(Plan.KeepOriginal, AttachmentPolicy.planFor("image/svg+xml", 1 * MB))
     }
 
     @Test
-    fun `images over the 4MB threshold are compressed`() {
-        assertEquals(Plan.CompressImage, AttachmentPolicy.planFor("image/jpeg", 5 * MB))
+    fun `static raster images are compressed regardless of size`() {
+        assertEquals(Plan.CompressImage, AttachmentPolicy.planFor("image/jpeg", 3 * MB))
+        assertEquals(Plan.CompressImage, AttachmentPolicy.planFor("image/png", 200 * 1024))
         assertEquals(Plan.CompressImage, AttachmentPolicy.planFor("image/png", 12 * MB))
-        assertEquals(Plan.CompressImage, AttachmentPolicy.planFor("image/webp", 4 * MB + 1))
+        assertEquals(Plan.CompressImage, AttachmentPolicy.planFor("image/webp", 1))
+        assertEquals(Plan.CompressImage, AttachmentPolicy.planFor("image/bmp", 512))
         // Case-insensitive mime match.
         assertEquals(Plan.CompressImage, AttachmentPolicy.planFor("image/JPEG", 5 * MB))
     }
 
     @Test
-    fun `images at exactly the threshold stay original`() {
-        assertEquals(Plan.KeepOriginal, AttachmentPolicy.planFor("image/jpeg", 4 * MB))
+    fun `empty images stay original`() {
+        assertEquals(Plan.KeepOriginal, AttachmentPolicy.planFor("image/jpeg", 0))
+        assertEquals(Plan.KeepOriginal, AttachmentPolicy.planFor("image/png", 0))
     }
 
     @Test

@@ -6,24 +6,24 @@ import Foundation
 /// are kept verbatim so the two mobile clients behave identically.
 ///
 /// Wire contract (`rest.md` uploads): `POST /api/sessions/:id/upload` is
-/// JSON + base64 with a hard 50 MB decoded limit. The web sends originals
-/// (`attachmentAdapter.ts`); on mobile data that is hostile for camera
-/// photos, so images above ``imageCompressThresholdBytes`` are downscaled to
-/// ``maxImageDimension`` px and re-encoded as JPEG (``compressJPEGQuality``)
-/// before upload. Non-image files always keep their original bytes.
+/// JSON + base64 with a hard 50 MB decoded limit. Static raster images
+/// above ``imageCompressThresholdBytes`` are re-encoded at full original
+/// resolution as high-quality JPEG (``compressJPEGQuality``, alpha flattened
+/// onto white) and replaced only when the encoded JPEG is smaller (or when
+/// the original exceeds ``maxUploadBytes``). Non-image files, animated GIFs,
+/// and SVGs always keep their original bytes.
 public enum AttachmentPolicy {
 
     /// Hub upload ceiling (decoded bytes) — `MAX_UPLOAD_BYTES` on the web.
     public static let maxUploadBytes = 50 * 1024 * 1024
 
-    /// Images larger than this get downscaled + JPEG-recompressed.
-    public static let imageCompressThresholdBytes = 4 * 1024 * 1024
+    /// Static raster images larger than this are candidates for visually
+    /// lossless JPEG compression (0 = try all non-empty static images;
+    /// preparer keeps the original whenever JPEG is not smaller).
+    public static let imageCompressThresholdBytes = 0
 
-    /// Longest edge after downscaling.
-    public static let maxImageDimension = 2048
-
-    /// JPEG quality for recompressed uploads (Android: 85/100).
-    public static let compressJPEGQuality = 0.85
+    /// Visually lossless JPEG quality for uploaded images (Android: 92/100).
+    public static let compressJPEGQuality = 0.92
 
     /// Longest edge of the thumbnail embedded as `AttachmentMetadata.previewUrl`
     /// (a JPEG data URL). The web embeds the full original (≤ 5 MB) there; a
@@ -49,6 +49,7 @@ public enum AttachmentPolicy {
         "image/webp",
         "image/heic",
         "image/heif",
+        "image/bmp",
     ]
 
     /// What the preparer should do with a picked file.
@@ -56,7 +57,8 @@ public enum AttachmentPolicy {
         /// Upload the original bytes untouched.
         case keepOriginal
 
-        /// Downscale to ``maxImageDimension`` + JPEG-recompress, then upload.
+        /// Re-encode at full resolution as high-quality JPEG (keeping the
+        /// original when the JPEG is not smaller and fits ``maxUploadBytes``).
         case compressImage
 
         /// Over the 50 MB wire cap and not recoverable by compression.

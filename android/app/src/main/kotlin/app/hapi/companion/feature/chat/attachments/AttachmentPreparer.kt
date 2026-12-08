@@ -3,10 +3,15 @@ package app.hapi.companion.feature.chat.attachments
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.Matrix
+import android.media.ExifInterface
 import android.net.Uri
 import android.provider.OpenableColumns
 import android.webkit.MimeTypeMap
 import androidx.core.content.FileProvider
+import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.InputStream
@@ -48,11 +53,12 @@ class CameraCapture(val uri: Uri, val file: File) {
  * metadata + bytes, `BitmapFactory` downscaling, JPEG re-encode, thumbnail
  * generation, and the FileProvider scratch file for `TakePicture`.
  *
- * Compression stance (differs from web, which uploads originals): images over
- * [AttachmentPolicy.IMAGE_COMPRESS_THRESHOLD_BYTES] are downscaled to
- * [AttachmentPolicy.MAX_IMAGE_DIMENSION] px JPEG — phone photos are 5–15 MB
- * of mostly-wasted agent context on mobile data. Non-image files always keep
- * their original bytes; anything still over 50 MB is rejected.
+ * Compression stance (matches web & iOS): static raster images are re-encoded
+ * at full original resolution as high-quality JPEG
+ * ([AttachmentPolicy.COMPRESS_JPEG_QUALITY], alpha flattened onto white) and
+ * replaced only when the encoded JPEG is strictly smaller (or when the original
+ * exceeds 50 MB). Non-image files, animated GIFs, and SVGs always keep their
+ * original bytes; anything still over 50 MB is rejected.
  */
 class AttachmentPreparer(
     context: Context,
@@ -153,7 +159,8 @@ class AttachmentPreparer(
             AttachmentPolicy.Plan.CompressImage -> {
                 val compressed = recompress(original)
                 when {
-                    compressed != null -> PrepareResult.Ready(
+                    compressed != null &&
+                        (compressed.size < original.size || original.size > AttachmentPolicy.MAX_UPLOAD_BYTES) -> PrepareResult.Ready(
                         PreparedAttachment(
                             id = id,
                             filename = AttachmentPolicy.compressedFilename(filename),
@@ -162,8 +169,9 @@ class AttachmentPreparer(
                             previewBytes = thumbnail(compressed),
                         ),
                     )
-                    // Undecodable (e.g. HEIC on API 26/27): fall back to the
-                    // original when it fits the wire cap, reject otherwise.
+                    // Undecodable (e.g. HEIC on API 26/27) or already smaller
+                    // than our JPEG re-encode: keep the original when it fits
+                    // the wire cap, reject otherwise.
                     original.size <= AttachmentPolicy.MAX_UPLOAD_BYTES -> PrepareResult.Ready(
                         PreparedAttachment(
                             id = id,
@@ -179,15 +187,12 @@ class AttachmentPreparer(
         }
     }
 
-    /** Downscale to ≤ [AttachmentPolicy.MAX_IMAGE_DIMENSION] px JPEG, or null when undecodable/still too big. */
+    /** Re-encode at full original resolution as high-quality JPEG (alpha flattened onto white), or null when undecodable/still too big. */
     private fun recompress(original: ByteArray): ByteArray? {
-        val encoded = encodeScaledJpeg(
+        val encoded = encodeFullResolutionJpeg(
             original,
-            AttachmentPolicy.MAX_IMAGE_DIMENSION,
             AttachmentPolicy.COMPRESS_JPEG_QUALITY,
         ) ?: return null
-        // Belt-and-braces: a 2048px JPEG is always far under 50 MB, but the
-        // wire cap is a hard contract.
         return encoded.takeIf { it.size <= AttachmentPolicy.MAX_UPLOAD_BYTES }
     }
 
@@ -197,6 +202,22 @@ class AttachmentPreparer(
         AttachmentPolicy.PREVIEW_MAX_DIMENSION,
         AttachmentPolicy.PREVIEW_JPEG_QUALITY,
     )
+
+    private fun encodeFullResolutionJpeg(source: ByteArray, quality: Int): ByteArray? {
+        try {
+            val decoded = BitmapFactory.decodeByteArray(source, 0, source.size) ?: return null
+            val oriented = applyExifOrientation(decoded, source)
+            val flattened = flattenOntoWhite(oriented)
+            val out = ByteArrayOutputStream()
+            val ok = flattened.compress(Bitmap.CompressFormat.JPEG, quality, out)
+            flattened.recycle()
+            return if (ok) out.toByteArray() else null
+        } catch (_: Exception) {
+            return null
+        } catch (_: OutOfMemoryError) {
+            return null
+        }
+    }
 
     private fun encodeScaledJpeg(source: ByteArray, maxDimension: Int, quality: Int): ByteArray? {
         try {
@@ -208,23 +229,67 @@ class AttachmentPreparer(
                 inSampleSize = AttachmentPolicy.sampleSizeFor(bounds.outWidth, bounds.outHeight, maxDimension)
             }
             val decoded = BitmapFactory.decodeByteArray(source, 0, source.size, options) ?: return null
-            val (targetW, targetH) = AttachmentPolicy.scaledDimensions(decoded.width, decoded.height, maxDimension)
-            val scaled = if (targetW != decoded.width || targetH != decoded.height) {
-                Bitmap.createScaledBitmap(decoded, targetW, targetH, true).also {
-                    if (it !== decoded) decoded.recycle()
+            val oriented = applyExifOrientation(decoded, source)
+            val (targetW, targetH) = AttachmentPolicy.scaledDimensions(oriented.width, oriented.height, maxDimension)
+            val scaled = if (targetW != oriented.width || targetH != oriented.height) {
+                Bitmap.createScaledBitmap(oriented, targetW, targetH, true).also {
+                    if (it !== oriented) oriented.recycle()
                 }
             } else {
-                decoded
+                oriented
             }
+            val flattened = flattenOntoWhite(scaled)
             val out = ByteArrayOutputStream()
-            val ok = scaled.compress(Bitmap.CompressFormat.JPEG, quality, out)
-            scaled.recycle()
+            val ok = flattened.compress(Bitmap.CompressFormat.JPEG, quality, out)
+            flattened.recycle()
             return if (ok) out.toByteArray() else null
         } catch (_: Exception) {
             return null
         } catch (_: OutOfMemoryError) {
             return null
         }
+    }
+
+    private fun applyExifOrientation(bitmap: Bitmap, source: ByteArray): Bitmap {
+        val orientation = runCatching {
+            ExifInterface(ByteArrayInputStream(source)).getAttributeInt(
+                ExifInterface.TAG_ORIENTATION,
+                ExifInterface.ORIENTATION_NORMAL,
+            )
+        }.getOrDefault(ExifInterface.ORIENTATION_NORMAL)
+        val matrix = Matrix()
+        when (orientation) {
+            ExifInterface.ORIENTATION_FLIP_HORIZONTAL -> matrix.setScale(-1f, 1f)
+            ExifInterface.ORIENTATION_ROTATE_180 -> matrix.setRotate(180f)
+            ExifInterface.ORIENTATION_FLIP_VERTICAL -> {
+                matrix.setRotate(180f)
+                matrix.postScale(-1f, 1f)
+            }
+            ExifInterface.ORIENTATION_TRANSPOSE -> {
+                matrix.setRotate(90f)
+                matrix.postScale(-1f, 1f)
+            }
+            ExifInterface.ORIENTATION_ROTATE_90 -> matrix.setRotate(90f)
+            ExifInterface.ORIENTATION_TRANSVERSE -> {
+                matrix.setRotate(-90f)
+                matrix.postScale(-1f, 1f)
+            }
+            ExifInterface.ORIENTATION_ROTATE_270 -> matrix.setRotate(-90f)
+            else -> return bitmap
+        }
+        val transformed = Bitmap.createBitmap(bitmap, 0, 0, bitmap.width, bitmap.height, matrix, true)
+        if (transformed !== bitmap) bitmap.recycle()
+        return transformed
+    }
+
+    private fun flattenOntoWhite(bitmap: Bitmap): Bitmap {
+        if (!bitmap.hasAlpha()) return bitmap
+        val flattened = Bitmap.createBitmap(bitmap.width, bitmap.height, Bitmap.Config.ARGB_8888)
+        val canvas = Canvas(flattened)
+        canvas.drawColor(Color.WHITE)
+        canvas.drawBitmap(bitmap, 0f, 0f, null)
+        bitmap.recycle()
+        return flattened
     }
 
     // ------------------------------------------------------------- camera --

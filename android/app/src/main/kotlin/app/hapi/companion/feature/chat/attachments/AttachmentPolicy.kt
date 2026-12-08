@@ -7,25 +7,27 @@ import java.util.Base64
  * Android types, so every decision is JVM-testable.
  *
  * Wire contract (`rest.md` uploads): `POST /api/sessions/:id/upload` is
- * JSON + base64 with a hard 50 MB decoded limit. The web sends originals
- * (`attachmentAdapter.ts`); on mobile data that is hostile for camera
- * photos, so images above [IMAGE_COMPRESS_THRESHOLD_BYTES] are downscaled
- * to [MAX_IMAGE_DIMENSION] px and re-encoded as JPEG ([COMPRESS_JPEG_QUALITY])
- * before upload. Non-image files always keep their original bytes.
+ * JSON + base64 with a hard 50 MB decoded limit. Static raster images
+ * above [IMAGE_COMPRESS_THRESHOLD_BYTES] are re-encoded at full original
+ * resolution as high-quality JPEG ([COMPRESS_JPEG_QUALITY], alpha flattened
+ * onto white) and replaced only when the encoded JPEG is smaller (or when
+ * the original exceeds [MAX_UPLOAD_BYTES]). Non-image files, animated GIFs,
+ * and SVGs always keep their original bytes.
  */
 object AttachmentPolicy {
 
     /** Hub upload ceiling (decoded bytes) — `MAX_UPLOAD_BYTES` on the web. */
     const val MAX_UPLOAD_BYTES: Long = 50L * 1024 * 1024
 
-    /** Images larger than this get downscaled + JPEG-recompressed. */
-    const val IMAGE_COMPRESS_THRESHOLD_BYTES: Long = 4L * 1024 * 1024
+    /**
+     * Static raster images larger than this are candidates for visually
+     * lossless JPEG compression (0 = try all non-empty static images;
+     * preparer keeps the original whenever JPEG is not smaller).
+     */
+    const val IMAGE_COMPRESS_THRESHOLD_BYTES: Long = 0L
 
-    /** Longest edge after downscaling. */
-    const val MAX_IMAGE_DIMENSION: Int = 2048
-
-    /** JPEG quality for recompressed uploads. */
-    const val COMPRESS_JPEG_QUALITY: Int = 85
+    /** Visually lossless JPEG quality for uploaded images (iOS/Web: 0.92). */
+    const val COMPRESS_JPEG_QUALITY: Int = 92
 
     /**
      * Longest edge of the thumbnail embedded as `AttachmentMetadata.previewUrl`
@@ -57,6 +59,7 @@ object AttachmentPolicy {
         "image/webp",
         "image/heic",
         "image/heif",
+        "image/bmp",
     )
 
     /** What the preparer should do with a picked file. */
@@ -64,7 +67,7 @@ object AttachmentPolicy {
         /** Upload the original bytes untouched. */
         data object KeepOriginal : Plan
 
-        /** Downscale to [MAX_IMAGE_DIMENSION] + JPEG-recompress, then upload. */
+        /** Re-encode at full resolution as high-quality JPEG (keeping original when not smaller). */
         data object CompressImage : Plan
 
         /** Over the 50 MB wire cap and not recoverable by compression. */
