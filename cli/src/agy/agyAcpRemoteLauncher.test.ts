@@ -255,7 +255,13 @@ function makeSession(sessionId: string | null = null) {
 function launch(
     session: AgySession,
     backends: FakeAgyBackend[],
-    opts: { cancelHardStopMs?: number; killSettleMs?: number; brainDir?: string } = {}
+    opts: {
+        cancelHardStopMs?: number;
+        killSettleMs?: number;
+        brainDir?: string;
+        falseBusyQuietMs?: number;
+        falseBusyPollMs?: number;
+    } = {}
 ) {
     const created: FakeAgyBackend[] = [];
     const launcher = new AgyAcpRemoteLauncher(session, {
@@ -263,6 +269,8 @@ function launch(
         cancelHardStopMs: opts.cancelHardStopMs ?? 2_000,
         killSettleMs: opts.killSettleMs,
         brainDir: opts.brainDir,
+        falseBusyQuietMs: opts.falseBusyQuietMs,
+        falseBusyPollMs: opts.falseBusyPollMs,
         createBackend: () => {
             const backend = backends.shift() ?? new FakeAgyBackend();
             created.push(backend);
@@ -2377,6 +2385,113 @@ describe('AgyAcpRemoteLauncher questions (agy ask_question)', () => {
             queue.push('/swarm split the lexer into modules', REVIEW, 'local-swarm-task-1');
             await vi.waitFor(() => expect(backend.prompts).toHaveLength(1));
             expect(backend.prompts[0]).toEqual([{ type: 'text', text: '/swarm split the lexer into modules' }]);
+
+            queue.close();
+            await run;
+        } finally {
+            rmSync(brainDir, { recursive: true, force: true });
+        }
+    });
+
+    it('auto-unwedges a queued message via soft-steer when agy finishes its final response but leaves prompt open', async () => {
+        const brainDir = mkdtempSync(join(tmpdir(), 'hapi-agy-false-busy-'));
+        try {
+            const logsDir = join(brainDir, 'agy-conv-new', '.system_generated', 'logs');
+            mkdirSync(logsDir, { recursive: true });
+            const transcriptPath = join(logsDir, 'transcript.jsonl');
+
+            const { session, queue, client } = makeSession();
+            const backend = new FakeAgyBackend();
+            let releaseMainPrompt!: () => void;
+            backend.promptScripts.push((onUpdate) => new Promise<void>((resolve) => {
+                releaseMainPrompt = () => {
+                    onUpdate({ type: 'turn_complete', stopReason: 'end_turn' });
+                    resolve();
+                };
+                onUpdate({ type: 'text', text: 'Done, background task still running.' });
+                writeFileSync(transcriptPath, [
+                    JSON.stringify({ step_index: 1, source: 'USER', type: 'USER_INPUT', status: 'DONE', content: 'start' }),
+                    JSON.stringify({ step_index: 2, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', content: 'Done, background task still running.' })
+                ].join('\n') + '\n');
+            }));
+
+            const { run } = launch(session, [backend], {
+                brainDir,
+                falseBusyQuietMs: 40,
+                falseBusyPollMs: 15
+            });
+
+            queue.push('start', REVIEW, 'local-1');
+            await vi.waitFor(() => expect(backend.prompts).toHaveLength(1));
+
+            // User sends a follow-up while agy acp is stuck open on a background task.
+            queue.push('follow up', REVIEW, 'local-2');
+
+            // Auto-unwedge dispatches the queued message via soft-steer without cancel.
+            await vi.waitFor(() => expect(backend.steerPrompts).toHaveLength(1));
+            expect(backend.steerPrompts[0]).toEqual([{ type: 'text', text: 'follow up' }]);
+            expect(backend.cancelCalls).toHaveLength(0);
+            expect(client.setSteerDeliveryState).toHaveBeenCalledWith(['local-2'], 'dispatching');
+
+            // Simulate agy accepting the steer and closing the turn cleanly.
+            backend.echo?.('follow up');
+            await vi.waitFor(() => expect(client.emitMessagesConsumed).toHaveBeenCalledWith(['local-2'], { steered: true }));
+            releaseMainPrompt();
+            backend.steerCompletions[0]!.resolve('end_turn');
+
+            queue.close();
+            await run;
+        } finally {
+            rmSync(brainDir, { recursive: true, force: true });
+        }
+    });
+
+    it('does not auto-unwedge while the model is still executing tool calls', async () => {
+        const brainDir = mkdtempSync(join(tmpdir(), 'hapi-agy-still-busy-'));
+        try {
+            const logsDir = join(brainDir, 'agy-conv-new', '.system_generated', 'logs');
+            mkdirSync(logsDir, { recursive: true });
+            const transcriptPath = join(logsDir, 'transcript.jsonl');
+
+            const { session, queue } = makeSession();
+            const backend = new FakeAgyBackend();
+            let releaseMainPrompt!: () => void;
+            backend.promptScripts.push((onUpdate) => new Promise<void>((resolve) => {
+                releaseMainPrompt = () => {
+                    onUpdate({ type: 'turn_complete', stopReason: 'end_turn' });
+                    resolve();
+                };
+                onUpdate({ type: 'text', text: 'Running command...' });
+                writeFileSync(transcriptPath, [
+                    JSON.stringify({ step_index: 1, source: 'USER', type: 'USER_INPUT', status: 'DONE', content: 'run tests' }),
+                    JSON.stringify({
+                        step_index: 2,
+                        source: 'MODEL',
+                        type: 'PLANNER_RESPONSE',
+                        status: 'DONE',
+                        content: 'Running command...',
+                        tool_calls: [{ name: 'run_command', args: { CommandLine: '"npm test"' } }]
+                    })
+                ].join('\n') + '\n');
+            }));
+
+            const { run } = launch(session, [backend], {
+                brainDir,
+                falseBusyQuietMs: 30,
+                falseBusyPollMs: 15
+            });
+
+            queue.push('run tests', REVIEW, 'local-1');
+            await vi.waitFor(() => expect(backend.prompts).toHaveLength(1));
+
+            queue.push('wait for it', REVIEW, 'local-2');
+            await new Promise((resolve) => setTimeout(resolve, 120));
+            expect(backend.steerPrompts).toHaveLength(0);
+            expect(queue.size()).toBe(1);
+
+            releaseMainPrompt();
+            await vi.waitFor(() => expect(backend.prompts).toHaveLength(2));
+            expect(backend.prompts[1]).toEqual([{ type: 'text', text: 'wait for it' }]);
 
             queue.close();
             await run;

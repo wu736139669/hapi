@@ -667,7 +667,9 @@ public final class ChatInteractor {
     /// first in submission order, then scheduled by fire time.
     public var queuedRows: [QueuedMessageRow] {
         guard let windowState else { return [] }
-        let thinking = currentSessionState().thinking
+        let sessionState = currentSessionState()
+        let thinking = sessionState.thinking
+        let deliveryActive = sessionState.active && thinking
         // Web `steeringSupported` + `hasActiveSteeringTurn`: hide Steer for
         // flavors that cannot take it, and require the provider's active-turn
         // signal (`steeringActive`, or `thinking` for pi).
@@ -697,7 +699,9 @@ public final class ChatInteractor {
         }.map(\.element)
         return sorted.map { row in
             let preview = Self.queuedPreview(row)
-            let canAct = Self.hasServerEcho(row) && !queuedOpPending
+            let deliveryPending = row.deliveryPending && deliveryActive
+            let needsResolution = row.status == .indeterminate && !deliveryPending
+            let canAct = Self.hasServerEcho(row) && !queuedOpPending && !deliveryPending
             return QueuedMessageRow(
                 id: row.id,
                 localId: row.localId,
@@ -706,8 +710,9 @@ public final class ChatInteractor {
                 scheduledAt: row.scheduledAt,
                 canAct: canAct,
                 canSteer: canAct && steeringActive && thinking
-                    && row.scheduledAt == nil && row.status != .indeterminate,
-                indeterminate: row.status == .indeterminate
+                    && row.scheduledAt == nil && !needsResolution && !deliveryPending,
+                indeterminate: needsResolution,
+                deliveryPending: deliveryPending
             )
         }
     }
@@ -858,7 +863,20 @@ public final class ChatInteractor {
                         await store.markConsumed(localIds: [invokedLocalId], invokedAt: invokedAt)
                     }
                 case .steered:
-                    break // messages-consumed removes the row.
+                    if let localId = row.localId {
+                        await store.markDispatching(localIds: [localId])
+                        if let state = try? await self.api.queuedState(sessionId: self.sessionId, localIds: [localId]) {
+                            if let invoked = state.invokedLocalMessages.first(where: { $0.localId == localId }) {
+                                await store.markConsumed(localIds: [localId], invokedAt: invoked.invokedAt)
+                            } else if state.dispatchingLocalIds?.contains(localId) == true {
+                                await store.markDispatching(localIds: [localId])
+                            } else if state.indeterminateLocalIds?.contains(localId) == true {
+                                await store.markIndeterminate(localIds: [localId])
+                            } else if state.queuedLocalIds.contains(localId) {
+                                await store.markRequeued(localIds: [localId])
+                            }
+                        }
+                    }
                 }
             } catch {
                 self.emit(.notice(Self.errorMessage(error, fallback: "Failed to steer message")))

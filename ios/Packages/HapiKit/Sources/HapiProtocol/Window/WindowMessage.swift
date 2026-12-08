@@ -73,6 +73,9 @@ public final class WindowMessage: Sendable, Equatable {
     /// late `messages-consumed` can still settle it into the transcript) but
     /// is hidden from the queued bar. Cleared by requeue/consume.
     public let queueDismissed: Bool
+    /// `true` while a live steer dispatch is awaiting agent confirmation
+    /// (`delivery_state = 'dispatching'` on the hub).
+    public let deliveryPending: Bool
 
     public init(
         contentRevision: Int? = nil,
@@ -84,7 +87,8 @@ public final class WindowMessage: Sendable, Equatable {
         invokedAt: InvokedAtField = .absent,
         scheduledAt: Int? = nil,
         status: MessageStatus? = nil,
-        queueDismissed: Bool = false
+        queueDismissed: Bool = false,
+        deliveryPending: Bool = false
     ) {
         self.contentRevision = contentRevision
         self.id = id
@@ -96,6 +100,7 @@ public final class WindowMessage: Sendable, Equatable {
         self.scheduledAt = scheduledAt
         self.status = status
         self.queueDismissed = queueDismissed
+        self.deliveryPending = deliveryPending
     }
 
     /// Wrap a wire row. `DecryptedMessage` collapses the invokedAt tri-state
@@ -113,7 +118,8 @@ public final class WindowMessage: Sendable, Equatable {
             createdAt: wire.createdAt,
             invokedAt: wire.invokedAt.map(InvokedAtField.number) ?? .null,
             scheduledAt: wire.scheduledAt,
-            status: status ?? (wire.deliveryState == "indeterminate" ? .indeterminate : nil)
+            status: status ?? (wire.deliveryState == "indeterminate" ? .indeterminate : nil),
+            deliveryPending: wire.deliveryPending == true
         )
     }
 
@@ -160,12 +166,21 @@ public final class WindowMessage: Sendable, Equatable {
             contentRevision: contentRevision,
             id: id, seq: seq, localId: localId, content: content,
             createdAt: createdAt, invokedAt: .number(invokedAt),
-            scheduledAt: scheduledAt, status: status, queueDismissed: queueDismissed
+            scheduledAt: scheduledAt, status: status, queueDismissed: queueDismissed,
+            deliveryPending: false
         )
     }
 
-    public func withDeliveryState(_ state: String?) -> WindowMessage {
-        withStatus(state == "indeterminate" ? .indeterminate : (status ?? .queued))
+    public func withDeliveryState(_ state: String?, deliveryPending: Bool = false) -> WindowMessage {
+        let nextStatus = state == "indeterminate" ? .indeterminate : (status ?? .queued)
+        let nextPending = state == "indeterminate" ? deliveryPending : false
+        return WindowMessage(
+            contentRevision: contentRevision,
+            id: id, seq: seq, localId: localId, content: content,
+            createdAt: createdAt, invokedAt: invokedAt,
+            scheduledAt: scheduledAt, status: nextStatus, queueDismissed: queueDismissed,
+            deliveryPending: nextPending
+        )
     }
 
     /// Copy with the client-side status replaced.
@@ -174,7 +189,8 @@ public final class WindowMessage: Sendable, Equatable {
             contentRevision: contentRevision,
             id: id, seq: seq, localId: localId, content: content,
             createdAt: createdAt, invokedAt: invokedAt,
-            scheduledAt: scheduledAt, status: status, queueDismissed: queueDismissed
+            scheduledAt: scheduledAt, status: status, queueDismissed: queueDismissed,
+            deliveryPending: status == .indeterminate ? deliveryPending : false
         )
     }
 
@@ -185,7 +201,20 @@ public final class WindowMessage: Sendable, Equatable {
             contentRevision: contentRevision,
             id: id, seq: seq, localId: localId, content: content,
             createdAt: createdAt, invokedAt: invokedAt,
-            scheduledAt: scheduledAt, status: status, queueDismissed: dismissed
+            scheduledAt: scheduledAt, status: status, queueDismissed: dismissed,
+            deliveryPending: deliveryPending
+        )
+    }
+
+    /// Copy with `deliveryPending` set or cleared.
+    public func withDeliveryPending(_ pending: Bool) -> WindowMessage {
+        guard pending != deliveryPending else { return self }
+        return WindowMessage(
+            contentRevision: contentRevision,
+            id: id, seq: seq, localId: localId, content: content,
+            createdAt: createdAt, invokedAt: invokedAt,
+            scheduledAt: scheduledAt, status: status, queueDismissed: queueDismissed,
+            deliveryPending: pending
         )
     }
 
@@ -201,7 +230,8 @@ public final class WindowMessage: Sendable, Equatable {
             createdAt: createdAt,
             invokedAt: invokedAt.numberValue,
             scheduledAt: scheduledAt,
-            deliveryState: status == .indeterminate ? "indeterminate" : nil
+            deliveryState: status == .indeterminate ? "indeterminate" : nil,
+            deliveryPending: deliveryPending ? true : nil
         )
     }
 }
@@ -217,6 +247,7 @@ extension WindowMessage: Codable {
         case contentRevision
         case id, seq, localId, content, createdAt, invokedAt, scheduledAt, status
         case queueDismissed
+        case deliveryPending
     }
 
     public convenience init(from decoder: Decoder) throws {
@@ -244,7 +275,8 @@ extension WindowMessage: Codable {
             // a new client-side state must not break snapshot hydration.
             status: (try container.decodeIfPresent(String.self, forKey: .status))
                 .flatMap(MessageStatus.init(rawValue:)),
-            queueDismissed: try container.decodeIfPresent(Bool.self, forKey: .queueDismissed) ?? false
+            queueDismissed: try container.decodeIfPresent(Bool.self, forKey: .queueDismissed) ?? false,
+            deliveryPending: try container.decodeIfPresent(Bool.self, forKey: .deliveryPending) ?? false
         )
     }
 
@@ -269,6 +301,7 @@ extension WindowMessage: Codable {
         try container.encodeIfPresent(scheduledAt, forKey: .scheduledAt)
         try container.encodeIfPresent(status?.rawValue, forKey: .status)
         if queueDismissed { try container.encode(true, forKey: .queueDismissed) }
+        if deliveryPending { try container.encode(true, forKey: .deliveryPending) }
     }
 }
 

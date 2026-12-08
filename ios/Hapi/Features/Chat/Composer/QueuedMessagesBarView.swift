@@ -97,7 +97,15 @@ struct QueuedRowView: View {
                     .font(typography.toolSubtitleFont)
                     .foregroundStyle(theme.textPrimary)
                     .lineLimit(1)
-                if row.indeterminate {
+                if row.deliveryPending {
+                    HStack(spacing: 4) {
+                        ProgressView()
+                            .controlSize(.mini)
+                        Text("Waiting for agent confirmation")
+                            .font(typography.captionFont)
+                            .foregroundStyle(theme.textSecondary)
+                    }
+                } else if row.indeterminate {
                     Text("Delivery outcome unknown")
                         .font(typography.captionFont)
                         .foregroundStyle(theme.danger)

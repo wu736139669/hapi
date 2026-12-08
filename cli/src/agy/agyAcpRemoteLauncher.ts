@@ -70,6 +70,8 @@ const REACTIVE_SETTLE_MS = 250;
 const REACTIVE_TOOL_PARK_MS = 1_500;
 const REACTIVE_SLOW_TOOL_PARK_MS = 10_000;
 const REACTIVE_MAX_IDLE_MS = 10 * 60_000;
+const FALSE_BUSY_QUIET_MS = 8_000;
+const FALSE_BUSY_POLL_MS = 1_000;
 
 /** `always-proceed` stays in agy's default mode; HAPI answers its requests. */
 export function agyAcpModeForPermission(mode: PermissionMode | undefined): string {
@@ -209,6 +211,14 @@ type AgyTurn = {
     deferredLiveCommandCalls: Map<string, Extract<AgentMessage, { type: 'tool_call' }>>;
     corroboratedSyntheticMatches: number;
     turnStartStepIndex: number;
+    // Synced transcript step index right before `session/prompt` is sent.
+    promptStartStepIndex: number;
+    // Last timestamp of ACP output, user echo, steer dispatch, or user-wait end.
+    lastActivityAt: number;
+    // Highest final PLANNER_RESPONSE step_index already auto-unwedged in this turn.
+    lastAutoUnwedgeStepIndex: number | null;
+    // Queued message localIds already attempted for auto-unwedge in this turn.
+    autoUnwedgedLocalIds: Set<string>;
     // Settled non-live assistant text segments streamed during this turn, used
     // to distinguish intra-turn SYSTEM_MESSAGE folds from post-turn wakeups.
     streamedTextCounts: Map<string, number>;
@@ -250,6 +260,9 @@ export class AgyAcpRemoteLauncher extends RemoteLauncherBase {
     private readonly brainDir: string;
     private readonly reactivePollMs: number;
     private readonly reactiveTimings: AgyReactiveTimingConfig;
+    private readonly falseBusyQuietMs: number;
+    private readonly falseBusyPollMs: number;
+    private autoUnwedgeInFlight = false;
     private turnSettled: Promise<void> | null = null;
     // Option labels each question card showed, by agy tool call id.
     private readonly questionLabels = new Map<string, string[][]>();
@@ -317,6 +330,8 @@ export class AgyAcpRemoteLauncher extends RemoteLauncherBase {
         reactiveToolParkMs?: number;
         reactiveSlowToolParkMs?: number;
         reactiveMaxIdleMs?: number;
+        falseBusyQuietMs?: number;
+        falseBusyPollMs?: number;
     } = {}) {
         super(process.env.DEBUG ? session.logPath : undefined);
         this.session = session;
@@ -326,6 +341,8 @@ export class AgyAcpRemoteLauncher extends RemoteLauncherBase {
         this.killSettleMs = opts.killSettleMs ?? KILL_SETTLE_MS;
         this.brainDir = opts.brainDir ?? defaultAgyBrainDir();
         this.reactivePollMs = opts.reactivePollMs ?? REACTIVE_POLL_MS;
+        this.falseBusyQuietMs = opts.falseBusyQuietMs ?? FALSE_BUSY_QUIET_MS;
+        this.falseBusyPollMs = opts.falseBusyPollMs ?? FALSE_BUSY_POLL_MS;
         this.reactiveTimings = {
             settleMs: opts.reactiveSettleMs ?? REACTIVE_SETTLE_MS,
             toolParkMs: opts.reactiveToolParkMs ?? REACTIVE_TOOL_PARK_MS,
@@ -911,7 +928,11 @@ export class AgyAcpRemoteLauncher extends RemoteLauncherBase {
                     onUserWait: () => {
                         const turn = this.turn;
                         if (!turn) return () => {};
-                        return turn.generation.beginUserWait();
+                        const endWait = turn.generation.beginUserWait();
+                        return () => {
+                            turn.lastActivityAt = Date.now();
+                            endWait();
+                        };
                     }
                 }
             );
@@ -1024,6 +1045,10 @@ export class AgyAcpRemoteLauncher extends RemoteLauncherBase {
             deferredLiveCommandCalls: new Map(),
             corroboratedSyntheticMatches: 0,
             turnStartStepIndex: this.lastTranscriptStepIndex,
+            promptStartStepIndex: this.lastTranscriptStepIndex,
+            lastActivityAt: Date.now(),
+            lastAutoUnwedgeStepIndex: null,
+            autoUnwedgedLocalIds: new Set(),
             streamedTextCounts: new Map(),
             numTurns: undefined,
             transcriptNumTurns: undefined,
@@ -1052,6 +1077,7 @@ export class AgyAcpRemoteLauncher extends RemoteLauncherBase {
         // Registered before any await so Stop can reach the turn while agy
         // restarts or switches settings.
         this.turn = turn;
+        let falseBusyTimer: ReturnType<typeof setInterval> | null = null;
         try {
             if (swarmBoardCommand) {
                 if (!this.acpSessionId && (this.backendLost || !this.backend || !this.backend.isTransportAlive())) {
@@ -1120,6 +1146,7 @@ export class AgyAcpRemoteLauncher extends RemoteLauncherBase {
                 }
             }
             turn.turnStartStepIndex = commandWindowAfterStepIndex;
+            turn.promptStartStepIndex = turnStartStepIndex;
             turn.priorBackgroundCallIds = new Set(this.backgroundCommands.map((entry) => entry.callId));
             resolveAgyBackgroundTaskIds(this.brainDir, acpSessionId, this.backgroundCommands, commandWindowAfterStepIndex);
             for (const entry of this.backgroundCommands) {
@@ -1132,10 +1159,18 @@ export class AgyAcpRemoteLauncher extends RemoteLauncherBase {
             }
             const prompt: PromptContent[] = [{ type: 'text', text: message }];
             session.client.updateAgentState((state) => ({ ...state, steeringActive: true }));
+            falseBusyTimer = setInterval(() => {
+                this.maybeAutoUnwedgeQueuedMessage(turn);
+            }, this.falseBusyPollMs);
+            falseBusyTimer.unref?.();
             try {
                 await backend.prompt(acpSessionId, prompt, (update) => this.handleTurnUpdate(turn, update), {
                     timing: {
-                        onSent: () => { turn.sentAt = Date.now(); },
+                        onSent: () => {
+                            const now = Date.now();
+                            turn.sentAt = now;
+                            turn.lastActivityAt = now;
+                        },
                         onAnswered: () => {
                             turn.answeredAt = Date.now();
                             turn.answerMain();
@@ -1169,6 +1204,10 @@ export class AgyAcpRemoteLauncher extends RemoteLauncherBase {
             }
             this.closeBackgroundCommands(turn, commandWindowAfterStepIndex);
         } finally {
+            if (falseBusyTimer) {
+                clearInterval(falseBusyTimer);
+                falseBusyTimer = null;
+            }
             if (turn.aborted) this.syncTranscriptCursor();
             this.questionLabels.clear();
             // After a Stop or a lost agy process, agy may have dropped a steer
@@ -1399,6 +1438,9 @@ export class AgyAcpRemoteLauncher extends RemoteLauncherBase {
 
         try {
             await steer.dispatched;
+            if (this.turn === turn) {
+                turn.lastActivityAt = Date.now();
+            }
         } catch (error) {
             if (isAcpIndeterminateError(error)) {
                 markIndeterminate();
@@ -1433,9 +1475,65 @@ export class AgyAcpRemoteLauncher extends RemoteLauncherBase {
         return { steered: true };
     }
 
+    /**
+     * Auto-unwedges a "false-busy" `agy acp` turn: when `agy` already wrote a
+     * tool-less DONE `PLANNER_RESPONSE` and went quiet (e.g. an orphaned
+     * background task kept `session/prompt` open without `end_turn`), dispatch
+     * the head queued message via soft-steer instead of leaving it stuck.
+     */
+    private maybeAutoUnwedgeQueuedMessage(turn: AgyTurn): void {
+        if (this.autoUnwedgeInFlight || this.turn !== turn || turn.aborted || this.shouldExit || this.backendLost) {
+            return;
+        }
+        if (this.session.queue.size() === 0) return;
+        if (!turn.sawActivity || turn.sentAt === null || turn.unechoedSteers.length > 0) return;
+        if (Date.now() - turn.lastActivityAt < this.falseBusyQuietMs) return;
+        if (this.permissionHandler?.hasPendingRequests()) return;
+        const backend = this.backend;
+        const acpSessionId = this.acpSessionId;
+        if (!backend || !acpSessionId || !backend.isTransportAlive()) return;
+
+        const head = this.session.queue.queue[0];
+        if (!head || !head.localId || head.isolate || head.internal || head.modeHash !== turn.modeHash) {
+            return;
+        }
+        if (turn.autoUnwedgedLocalIds.has(head.localId)) return;
+
+        const steps = readAgyTranscriptStepsAfter(this.brainDir, acpSessionId, turn.promptStartStepIndex);
+        if (steps.length === 0) return;
+        const lastStep = steps[steps.length - 1]!;
+        const isFinalPlannerResponse = lastStep.source === 'MODEL'
+            && lastStep.type === 'PLANNER_RESPONSE'
+            && lastStep.status === 'DONE'
+            && (!Array.isArray(lastStep.tool_calls) || lastStep.tool_calls.length === 0);
+        if (!isFinalPlannerResponse) return;
+        if (turn.lastAutoUnwedgeStepIndex !== null && lastStep.step_index <= turn.lastAutoUnwedgeStepIndex) {
+            return;
+        }
+
+        const localId = head.localId;
+        turn.autoUnwedgedLocalIds.add(localId);
+        this.autoUnwedgeInFlight = true;
+        logger.debug('[agy-acp] auto-unwedging false-busy turn for queued message', {
+            localId,
+            stepIndex: lastStep.step_index,
+            quietMs: Date.now() - turn.lastActivityAt
+        });
+        void this.handleSteer({ localId }).then((result) => {
+            if (result.steered && this.turn === turn) {
+                turn.lastAutoUnwedgeStepIndex = lastStep.step_index;
+            }
+        }).catch((error) => {
+            logger.debug('[agy-acp] auto-unwedge steer failed', error);
+        }).finally(() => {
+            this.autoUnwedgeInFlight = false;
+        });
+    }
+
     private handleUserEcho(text: string): void {
         const turn = this.turn;
         if (!turn) return;
+        turn.lastActivityAt = Date.now();
         turn.acknowledge();
         // Text that does not continue the prompt (a stray echo, or agy
         // skipping the prompt's echo) is checked against the steers, and the
@@ -1640,6 +1738,7 @@ export class AgyAcpRemoteLauncher extends RemoteLauncherBase {
     }
 
     private handleTurnUpdate(turn: AgyTurn, message: AgentMessage): void {
+        turn.lastActivityAt = Date.now();
         switch (message.type) {
             case 'usage':
                 turn.usage = addAgyUsage(turn.usage, message);

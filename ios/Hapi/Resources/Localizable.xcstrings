@@ -13127,6 +13127,23 @@
         }
       }
     },
+    "Waiting for agent confirmation" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Ожидание подтверждения от агента"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "等待代理确认接收"
+          }
+        }
+      }
+    },
     "Waiting for output…" : {
       "extractionState" : "manual",
       "localizations" : {

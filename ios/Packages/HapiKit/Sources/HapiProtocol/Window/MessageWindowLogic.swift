@@ -698,15 +698,33 @@ public enum MessageWindowLogic {
         _ previous: MessageWindowState,
         localIds: [String]
     ) -> MessageWindowState {
+        markUnconfirmedDelivery(previous, localIds: localIds, dispatching: false)
+    }
+
+    public static func markDispatching(
+        _ previous: MessageWindowState,
+        localIds: [String]
+    ) -> MessageWindowState {
+        markUnconfirmedDelivery(previous, localIds: localIds, dispatching: true)
+    }
+
+    private static func markUnconfirmedDelivery(
+        _ previous: MessageWindowState,
+        localIds: [String],
+        dispatching: Bool
+    ) -> MessageWindowState {
         if localIds.isEmpty { return previous }
         let idSet = Set(localIds)
         var changed = false
         let messages = previous.messages.map { message -> WindowMessage in
-            guard let localId = message.localId, idSet.contains(localId), message.status != .indeterminate else {
+            guard let localId = message.localId,
+                  idSet.contains(localId),
+                  message.invokedAtNumber == nil,
+                  !(message.status == .indeterminate && message.deliveryPending == dispatching) else {
                 return message
             }
             changed = true
-            return message.withStatus(.indeterminate)
+            return message.withDeliveryState("indeterminate", deliveryPending: dispatching)
         }
         return changed ? settingMessages(previous, messages) : previous
     }
@@ -714,12 +732,13 @@ public enum MessageWindowLogic {
     public static func markRequeued(
         _ previous: MessageWindowState,
         localIds: [String]
-    ) -> MessageWindowState {        if localIds.isEmpty { return previous }
+    ) -> MessageWindowState {
+        if localIds.isEmpty { return previous }
         let idSet = Set(localIds)
         var changed = false
         let messages = previous.messages.map { message -> WindowMessage in
             guard let localId = message.localId, idSet.contains(localId),
-                  message.status == .indeterminate || message.queueDismissed else {
+                  message.status == .indeterminate || message.deliveryPending || message.queueDismissed else {
                 return message
             }
             changed = true
@@ -782,7 +801,7 @@ public enum MessageWindowLogic {
             }
             let needsStatus = message.status != .sent
             let needsInvokedAt = message.hasExplicitNullInvokedAt
-            let needsClearDismiss = message.queueDismissed
+            let needsClearDismiss = message.queueDismissed || message.deliveryPending
             if !needsStatus && !needsInvokedAt && !needsClearDismiss { return message }
             changed = true
             var next = message
@@ -790,7 +809,8 @@ public enum MessageWindowLogic {
             if needsInvokedAt { next = next.withInvokedAt(invokedAt) }
             // Web `markMessagesConsumed` also clears the force-dismiss hold:
             // the row now belongs to the transcript, not the bar.
-            if needsClearDismiss { next = next.withQueueDismissed(false) }
+            if message.queueDismissed { next = next.withQueueDismissed(false) }
+            if next.deliveryPending { next = next.withDeliveryPending(false) }
             return next
         }
         if !changed { return previous }

@@ -858,6 +858,61 @@ struct ChatInteractorTests {
         #expect(steers == 1)
     }
 
+    @Test func steerMarksDeliveryPendingAndDistinguishesDispatchingFromUnknown() async throws {
+        let harness = try await ChatInteractionHarness(detail: chatDetail(
+            thinking: true,
+            agentState: AgentState(steeringActive: true)
+        ))
+        let window = await harness.window()
+        await window.ingestSSEMessages([
+            WindowMessage(wire: queuedServerRow(id: "srv-20", localId: "l-20", text: "steer pending"))
+        ])
+        #expect(await eventually {
+            harness.interactor.queuedRows.contains { $0.id == "srv-20" && $0.canSteer }
+        })
+
+        await harness.performer.script(
+            "POST", "/api/sessions/sess-1/messages/srv-20/steer",
+            json: #"{"status":"steered","localId":"l-20"}"#
+        )
+        await harness.performer.script(
+            "POST", "/api/sessions/sess-1/messages/queued-state",
+            json: #"{"queuedLocalIds":[],"indeterminateLocalIds":["l-20"],"dispatchingLocalIds":["l-20"],"invokedLocalMessages":[]}"#
+        )
+        harness.interactor.steerQueuedMessage("srv-20")
+
+        #expect(await eventually {
+            harness.interactor.queuedRows.contains {
+                $0.id == "srv-20" && $0.deliveryPending && !$0.indeterminate && !$0.canSteer && !$0.canAct
+            }
+        })
+
+        // Non-dispatching indeterminate event clears deliveryPending and shows unknown-outcome warning.
+        await window.onMessageEvent(
+            .messagesIndeterminate(namespace: nil, sessionId: "sess-1", localIds: ["l-20"], dispatching: false)
+        )
+        #expect(await eventually {
+            harness.interactor.queuedRows.contains {
+                $0.id == "srv-20" && !$0.deliveryPending && $0.indeterminate && $0.canAct
+            }
+        })
+
+        // Dispatching indeterminate SSE event marks deliveryPending again.
+        await window.onMessageEvent(
+            .messagesIndeterminate(namespace: nil, sessionId: "sess-1", localIds: ["l-20"], dispatching: true)
+        )
+        #expect(await eventually {
+            harness.interactor.queuedRows.contains {
+                $0.id == "srv-20" && $0.deliveryPending && !$0.indeterminate
+            }
+        })
+
+        // Consumed settles the row and removes it from the queued bar.
+        await window.markConsumed(localIds: ["l-20"], invokedAt: 980)
+        #expect(await eventually { harness.interactor.queuedRows.isEmpty })
+        #expect(await harness.row(localId: "l-20")?.deliveryPending == false)
+    }
+
     @Test func editCancelsAndPrefillsTheComposer() async throws {
         let harness = try await ChatInteractionHarness()
         await harness.window().ingestSSEMessages([

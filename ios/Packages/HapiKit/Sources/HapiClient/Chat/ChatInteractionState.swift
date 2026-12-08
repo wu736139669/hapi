@@ -36,6 +36,8 @@ public struct QueuedMessageRow: Equatable, Sendable, Identifiable {
     /// Steer offered: turn active, not future-scheduled, actionable.
     public let canSteer: Bool
     public let indeterminate: Bool
+    /// Live steer dispatch awaiting agent confirmation (web `deliveryPending`).
+    public let deliveryPending: Bool
 
     public init(
         id: String,
@@ -45,7 +47,8 @@ public struct QueuedMessageRow: Equatable, Sendable, Identifiable {
         scheduledAt: Int?,
         canAct: Bool,
         canSteer: Bool,
-        indeterminate: Bool = false
+        indeterminate: Bool = false,
+        deliveryPending: Bool = false
     ) {
         self.id = id
         self.localId = localId
@@ -55,6 +58,7 @@ public struct QueuedMessageRow: Equatable, Sendable, Identifiable {
         self.canAct = canAct
         self.canSteer = canSteer
         self.indeterminate = indeterminate
+        self.deliveryPending = deliveryPending
     }
 }
 

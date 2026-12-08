@@ -679,9 +679,13 @@ public actor MessageWindowController {
         case .messagesConsumed(_, let eventSessionId, let localIds, let invokedAt)
             where eventSessionId == sessionId:
             markConsumed(localIds: localIds, invokedAt: invokedAt)
-        case .messagesIndeterminate(_, let eventSessionId, let localIds)
+        case .messagesIndeterminate(_, let eventSessionId, let localIds, let dispatching)
             where eventSessionId == sessionId:
-            markIndeterminate(localIds: localIds)
+            if dispatching {
+                markDispatching(localIds: localIds)
+            } else {
+                markIndeterminate(localIds: localIds)
+            }
         case .messagesRequeued(_, let eventSessionId, let localIds)
             where eventSessionId == sessionId:
             markRequeued(localIds: localIds)
@@ -713,6 +717,11 @@ public actor MessageWindowController {
 
     public func markIndeterminate(localIds: [String]) {
         update { MessageWindowLogic.markIndeterminate($0, localIds: localIds) }
+        persist()
+    }
+
+    public func markDispatching(localIds: [String]) {
+        update { MessageWindowLogic.markDispatching($0, localIds: localIds) }
         persist()
     }
 
@@ -840,6 +849,7 @@ public actor MessageWindowController {
         guard !candidateLocalIds.isEmpty else { return }
         var queuedLocalIds: [String] = []
         var indeterminateLocalIds: [String] = []
+        var dispatchingLocalIds: [String] = []
         var invokedLocalMessages: [(localId: String, invokedAt: Int)] = []
         var start = 0
         while start < candidateLocalIds.count {
@@ -848,6 +858,7 @@ public actor MessageWindowController {
             let response = try await provider.queuedState(sessionId: sessionId, localIds: batch)
             queuedLocalIds += response.queuedLocalIds
             indeterminateLocalIds += response.indeterminateLocalIds ?? []
+            dispatchingLocalIds += response.dispatchingLocalIds ?? []
             invokedLocalMessages += response.invokedLocalMessages.map { ($0.localId, $0.invokedAt) }
             start = end
         }
@@ -860,8 +871,13 @@ public actor MessageWindowController {
         for invokedAt in timestamps {
             markConsumed(localIds: localIdsByTimestamp[invokedAt]!, invokedAt: invokedAt)
         }
-        markIndeterminate(localIds: indeterminateLocalIds)
-        reconcileQueuedLocalIds(candidateLocalIds: candidateLocalIds, queuedLocalIds: queuedLocalIds + indeterminateLocalIds)
+        let dispatchingSet = Set(dispatchingLocalIds)
+        markIndeterminate(localIds: indeterminateLocalIds.filter { !dispatchingSet.contains($0) })
+        markDispatching(localIds: dispatchingLocalIds)
+        reconcileQueuedLocalIds(
+            candidateLocalIds: candidateLocalIds,
+            queuedLocalIds: queuedLocalIds + indeterminateLocalIds + dispatchingLocalIds
+        )
     }
 
     // MARK: - Lifecycle transitions
