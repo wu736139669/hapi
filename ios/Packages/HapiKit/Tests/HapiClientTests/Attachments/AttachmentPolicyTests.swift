@@ -40,9 +40,17 @@ struct AttachmentPolicyTests {
 
     @Test func oversizedNonRecompressibleFilesAreRejected() {
         #expect(AttachmentPolicy.plan(forMimeType: "application/zip", sizeBytes: 51 * mb) == .reject)
-        #expect(AttachmentPolicy.plan(forMimeType: "video/mp4", sizeBytes: 200 * mb) == .reject)
         // GIF recompression would drop animation — over-cap GIFs reject.
         #expect(AttachmentPolicy.plan(forMimeType: "image/gif", sizeBytes: 51 * mb) == .reject)
+        // Videos over the 500 MB source ceiling reject.
+        #expect(AttachmentPolicy.plan(forMimeType: "video/mp4", sizeBytes: 501 * mb) == .reject)
+    }
+
+    @Test func recompressibleVideosAreCompressedUpToSourceCap() {
+        #expect(AttachmentPolicy.plan(forMimeType: "video/mp4", sizeBytes: 20 * mb) == .compressVideo)
+        #expect(AttachmentPolicy.plan(forMimeType: "video/quicktime", sizeBytes: 200 * mb) == .compressVideo)
+        #expect(AttachmentPolicy.plan(forMimeType: "video/mp4", sizeBytes: 500 * mb) == .compressVideo)
+        #expect(AttachmentPolicy.plan(forMimeType: "video/mp4", sizeBytes: 0) == .keepOriginal)
     }
 
     @Test func filesAtExactly50MBPass() {
@@ -55,8 +63,8 @@ struct AttachmentPolicyTests {
 
     @Test func readCapAllowsOversizedSourcesOnlyForRecompressibleImages() {
         #expect(AttachmentPolicy.readCap(forMimeType: "image/jpeg") == AttachmentPolicy.maxImageSourceBytes)
+        #expect(AttachmentPolicy.readCap(forMimeType: "video/mp4") == AttachmentPolicy.maxVideoSourceBytes)
         #expect(AttachmentPolicy.readCap(forMimeType: "image/gif") == AttachmentPolicy.maxUploadBytes)
-        #expect(AttachmentPolicy.readCap(forMimeType: "video/mp4") == AttachmentPolicy.maxUploadBytes)
         #expect(AttachmentPolicy.readCap(forMimeType: "application/pdf") == AttachmentPolicy.maxUploadBytes)
     }
 
@@ -81,6 +89,14 @@ struct AttachmentPolicyTests {
         #expect(AttachmentPolicy.compressedFilename("noext") == "noext.jpg")
         // A leading dot is a hidden-file name, not an extension.
         #expect(AttachmentPolicy.compressedFilename(".hidden") == ".hidden.jpg")
+    }
+
+    @Test func compressedVideoFilenameSwapsTheExtensionToMp4() {
+        #expect(AttachmentPolicy.compressedVideoFilename("clip.mov") == "clip.mp4")
+        #expect(AttachmentPolicy.compressedVideoFilename("IMG_0001.MOV") == "IMG_0001.mp4")
+        #expect(AttachmentPolicy.compressedVideoFilename("demo.mp4") == "demo.mp4")
+        #expect(AttachmentPolicy.compressedVideoFilename("noext") == "noext.mp4")
+        #expect(AttachmentPolicy.compressedVideoFilename(".hidden") == ".hidden.mp4")
     }
 
     // MARK: - Data URLs

@@ -1,4 +1,5 @@
 import { compareSessionSummaries } from '@hapi/protocol'
+import { compressVideoUploadIfHelpful } from '../videoCompression'
 import {
     AcknowledgeModelErrorRequestSchema,
     AttachedJobPatchSchema,
@@ -772,11 +773,16 @@ export function createSessionsRoutes(
         }
 
         try {
+            const uploadPayload = await compressVideoUploadIfHelpful({
+                filename: parsed.data.filename,
+                content: parsed.data.content,
+                mimeType: parsed.data.mimeType,
+            })
             const result = await engine.uploadFile(
                 sessionResult.sessionId,
-                parsed.data.filename,
-                parsed.data.content,
-                parsed.data.mimeType
+                uploadPayload.filename,
+                uploadPayload.content,
+                uploadPayload.mimeType
             )
             // Keep a durable hub copy of images so the chat can show a small
             // thumbnail inline and lazy-load the original from a cached URL.
@@ -787,9 +793,9 @@ export function createSessionsRoutes(
                     const saved = await engine.saveChatAttachmentCopy(
                         sessionResult.sessionId,
                         parsed.data.attachmentId,
-                        parsed.data.filename,
-                        parsed.data.mimeType,
-                        parsed.data.content
+                        uploadPayload.filename,
+                        uploadPayload.mimeType,
+                        uploadPayload.content
                     )
                     if (saved) {
                         return c.json({ ...result, attachmentId: saved.id, attachmentUrl: saved.url })
@@ -1974,12 +1980,17 @@ export function createSessionsRoutes(
         }
 
         const namespace = c.get('namespace')
+        const uploadPayload = await compressVideoUploadIfHelpful({
+            filename: parsed.data.filename,
+            content: parsed.data.content,
+            mimeType: parsed.data.mimeType,
+        })
         const result = await engine.uploadScratchlistAttachment(
             sessionResult.sessionId,
             namespace,
-            parsed.data.filename,
-            parsed.data.content,
-            parsed.data.mimeType
+            uploadPayload.filename,
+            uploadPayload.content,
+            uploadPayload.mimeType
         )
         if (!result.success) {
             const status = result.code === 'scratchlist_attachment_too_large' ? 413 : 400

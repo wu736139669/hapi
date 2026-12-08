@@ -263,8 +263,10 @@ struct ChatComposerView: View {
     private func ingestPhotoItem(_ item: PhotosPickerItem) async {
         let type = item.supportedContentTypes.first
         if type?.conforms(to: .audiovisualContent) == true {
-            // Videos import as a temp file (capped read in the preparer) so a
-            // multi-GB pick never has to fit in memory.
+            preparingAttachment = true
+            defer { preparingAttachment = false }
+            // Videos import as a temp file and transcode on-disk in the preparer
+            // so a multi-hundred-MB pick never has to fit in memory.
             guard let movie = try? await item.loadTransferable(type: PickedMovie.self) else {
                 interactor.postNotice(String(localized: "Couldn't read the selected video"))
                 return

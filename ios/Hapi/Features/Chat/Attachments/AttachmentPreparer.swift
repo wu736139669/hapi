@@ -1,3 +1,4 @@
+import AVFoundation
 import CoreGraphics
 import Foundation
 import HapiClient
@@ -38,11 +39,12 @@ enum AttachmentPreparer {
     /// In-memory bytes (photo picker loads, camera captures): apply the
     /// policy and build the prepared attachment.
     static func prepare(data: Data, filename: String, mimeType: String) async -> PrepareResult {
-        prepareBytes(filename: filename, mimeType: mimeType, original: data)
+        await prepareBytes(filename: filename, mimeType: mimeType, original: data)
     }
 
-    /// One `fileImporter` pick. The URL is security-scoped; the read happens
-    /// behind a cap so a surprise multi-GB pick cannot exhaust memory.
+    /// One `fileImporter` or video pick. The URL is security-scoped; videos
+    /// transcode directly from disk via `AVAssetExportSession` without loading
+    /// hundreds of MB of raw footage into RAM.
     static func prepare(fileURL: URL) async -> PrepareResult {
         let filename = fileURL.lastPathComponent
         let mimeType = mimeType(forFilename: filename)
@@ -59,6 +61,10 @@ enum AttachmentPreparer {
             return .tooLarge(filename: filename, sizeBytes: statedSize)
         }
 
+        if AttachmentPolicy.isRecompressibleVideoMime(mimeType) {
+            return await prepareVideoFile(url: fileURL, filename: filename, mimeType: mimeType, statedSize: statedSize)
+        }
+
         let cap = AttachmentPolicy.readCap(forMimeType: mimeType)
         guard let read = readUpTo(cap: cap, url: fileURL) else {
             return .unreadable(filename: filename)
@@ -66,7 +72,7 @@ enum AttachmentPreparer {
         if read.overflowed {
             return .tooLarge(filename: filename, sizeBytes: statedSize ?? cap)
         }
-        return prepareBytes(filename: filename, mimeType: mimeType, original: read.bytes)
+        return await prepareBytes(filename: filename, mimeType: mimeType, original: read.bytes)
     }
 
     // MARK: - Naming helpers (used by the picker UI)
@@ -133,7 +139,7 @@ enum AttachmentPreparer {
     // MARK: - Policy application
 
     /// Policy application over in-memory bytes (shared by every pick source).
-    private static func prepareBytes(filename: String, mimeType: String, original: Data) -> PrepareResult {
+    private static func prepareBytes(filename: String, mimeType: String, original: Data) async -> PrepareResult {
         switch AttachmentPolicy.plan(forMimeType: mimeType, sizeBytes: original.count) {
         case .reject:
             return .tooLarge(filename: filename, sizeBytes: original.count)
@@ -167,7 +173,113 @@ enum AttachmentPreparer {
                 ))
             }
             return .tooLarge(filename: filename, sizeBytes: original.count)
+
+        case .compressVideo:
+            let ext = (filename as NSString).pathExtension
+            let tempURL = FileManager.default.temporaryDirectory
+                .appendingPathComponent("hapi-src-\(UUID().uuidString).\(ext.isEmpty ? "mp4" : ext)")
+            defer { try? FileManager.default.removeItem(at: tempURL) }
+            if (try? original.write(to: tempURL, options: .atomic)) != nil,
+               let compressed = await compressVideo(at: tempURL),
+               compressed.count < original.count || original.count > AttachmentPolicy.maxUploadBytes {
+                return .ready(PreparedAttachment(
+                    filename: AttachmentPolicy.compressedVideoFilename(filename),
+                    mimeType: "video/mp4",
+                    bytes: compressed,
+                    previewBytes: nil
+                ))
+            }
+            if original.count <= AttachmentPolicy.maxUploadBytes {
+                return .ready(PreparedAttachment(
+                    filename: filename,
+                    mimeType: mimeType,
+                    bytes: original,
+                    previewBytes: nil
+                ))
+            }
+            return .tooLarge(filename: filename, sizeBytes: original.count)
         }
+    }
+
+    /// Transcode a picked video file on disk to compact H.264 MP4 before reading
+    /// bytes into memory; falls back to the original if it is already smaller
+    /// and fits the 50 MB wire cap.
+    private static func prepareVideoFile(
+        url: URL,
+        filename: String,
+        mimeType: String,
+        statedSize: Int?
+    ) async -> PrepareResult {
+        if let compressed = await compressVideo(at: url),
+           statedSize == nil || compressed.count < statedSize! || statedSize! > AttachmentPolicy.maxUploadBytes {
+            return .ready(PreparedAttachment(
+                filename: AttachmentPolicy.compressedVideoFilename(filename),
+                mimeType: "video/mp4",
+                bytes: compressed,
+                previewBytes: nil
+            ))
+        }
+        guard let read = readUpTo(cap: AttachmentPolicy.maxUploadBytes, url: url) else {
+            return .unreadable(filename: filename)
+        }
+        if read.overflowed {
+            return .tooLarge(filename: filename, sizeBytes: statedSize ?? AttachmentPolicy.maxUploadBytes)
+        }
+        return .ready(PreparedAttachment(
+            filename: filename,
+            mimeType: mimeType,
+            bytes: read.bytes,
+            previewBytes: nil
+        ))
+    }
+
+    /// Hardware-accelerated H.264 MP4 transcoding via `AVAssetExportSession`.
+    /// Tries 720p first for high compression ratio with crisp screen/video text,
+    /// stepping down to MediumQuality if the clip is still over 50 MB.
+    private static func compressVideo(at sourceURL: URL) async -> Data? {
+        let asset = AVURLAsset(url: sourceURL)
+        let presets = [AVAssetExportPreset1280x720, AVAssetExportPresetMediumQuality]
+
+        for preset in presets {
+            guard let session = AVAssetExportSession(asset: asset, presetName: preset) else {
+                continue
+            }
+            let outputURL = FileManager.default.temporaryDirectory
+                .appendingPathComponent("hapi-video-\(UUID().uuidString).mp4")
+            defer { try? FileManager.default.removeItem(at: outputURL) }
+
+            session.shouldOptimizeForNetworkUse = true
+            let exported: Bool
+            if #available(iOS 18.0, macCatalyst 18.0, *) {
+                do {
+                    try await session.export(to: outputURL, as: .mp4)
+                    exported = true
+                } catch {
+                    exported = false
+                }
+            } else {
+                session.outputURL = outputURL
+                session.outputFileType = .mp4
+                nonisolated(unsafe) let legacySession = session
+                await withCheckedContinuation { continuation in
+                    legacySession.exportAsynchronously {
+                        continuation.resume()
+                    }
+                }
+                exported = legacySession.status == .completed
+            }
+
+            guard exported else { continue }
+            guard let size = (try? outputURL.resourceValues(forKeys: [.fileSizeKey]))?.fileSize,
+                  size > 0,
+                  size <= AttachmentPolicy.maxUploadBytes else {
+                continue
+            }
+            if let data = try? Data(contentsOf: outputURL) {
+                return data
+            }
+        }
+        return nil
     }
 
     /// Re-encode at full original resolution as high-quality JPEG (alpha

@@ -39,6 +39,10 @@ public enum AttachmentPolicy {
     /// everything else stops at the wire cap (see ``readCap(forMimeType:)``).
     public static let maxImageSourceBytes = 192 * 1024 * 1024
 
+    /// Source file ceiling for videos transcoded on-disk before upload
+    /// (`AVAssetExportSession` streams from disk so raw bytes never enter RAM).
+    public static let maxVideoSourceBytes = 500 * 1024 * 1024
+
     /// Formats that are safe to decode + re-encode as a still JPEG. GIFs are
     /// excluded (recompression would drop animation) and SVG/unknown types
     /// are not bitmap-decodable — those upload as originals or get rejected.
@@ -52,6 +56,17 @@ public enum AttachmentPolicy {
         "image/bmp",
     ]
 
+    /// Video container formats that AVFoundation can transcode to H.264 MP4.
+    private static let recompressibleVideoMimes: Set<String> = [
+        "video/mp4",
+        "video/quicktime",
+        "video/x-m4v",
+        "video/m4v",
+        "video/mpeg",
+        "video/3gpp",
+        "video/3gpp2",
+    ]
+
     /// What the preparer should do with a picked file.
     public enum Plan: Equatable, Sendable {
         /// Upload the original bytes untouched.
@@ -61,18 +76,25 @@ public enum AttachmentPolicy {
         /// original when the JPEG is not smaller and fits ``maxUploadBytes``).
         case compressImage
 
+        /// Transcode to compact H.264 MP4 (keeping the original when the MP4
+        /// is not smaller and fits ``maxUploadBytes``).
+        case compressVideo
+
         /// Over the 50 MB wire cap and not recoverable by compression.
         case reject
     }
 
     /// Decide the handling for a file of `mimeType` and `sizeBytes`.
     ///
-    /// Recompressible images over the threshold are compressed even when the
-    /// original exceeds 50 MB — downscaling brings any camera photo far under
-    /// the cap (the post-compression size is re-checked by the preparer).
+    /// Recompressible images and videos are compressed even when the original
+    /// exceeds 50 MB (up to their source caps); the preparer re-checks the
+    /// compressed size against the 50 MB wire contract.
     public static func plan(forMimeType mimeType: String, sizeBytes: Int) -> Plan {
         if isRecompressibleImageMime(mimeType), sizeBytes > imageCompressThresholdBytes {
             return .compressImage
+        }
+        if isRecompressibleVideoMime(mimeType), sizeBytes > 0 {
+            return sizeBytes <= maxVideoSourceBytes ? .compressVideo : .reject
         }
         if sizeBytes > maxUploadBytes {
             return .reject
@@ -82,15 +104,29 @@ public enum AttachmentPolicy {
 
     /// How many bytes to read at most before giving up on a pick as too large.
     public static func readCap(forMimeType mimeType: String) -> Int {
-        isRecompressibleImageMime(mimeType) ? maxImageSourceBytes : maxUploadBytes
+        if isRecompressibleImageMime(mimeType) {
+            return maxImageSourceBytes
+        }
+        if isRecompressibleVideoMime(mimeType) {
+            return maxVideoSourceBytes
+        }
+        return maxUploadBytes
     }
 
     public static func isImageMime(_ mimeType: String) -> Bool {
-        mimeType.hasPrefix("image/")
+        mimeType.lowercased().hasPrefix("image/")
+    }
+
+    public static func isVideoMime(_ mimeType: String) -> Bool {
+        mimeType.lowercased().hasPrefix("video/")
     }
 
     public static func isRecompressibleImageMime(_ mimeType: String) -> Bool {
         recompressibleImageMimes.contains(mimeType.lowercased())
+    }
+
+    public static func isRecompressibleVideoMime(_ mimeType: String) -> Bool {
+        recompressibleVideoMimes.contains(mimeType.lowercased())
     }
 
     // The Android policy also carries `sampleSizeFor` (a BitmapFactory
@@ -119,10 +155,19 @@ public enum AttachmentPolicy {
     /// extension to `.jpg` (a `shot.png` upload that is actually JPEG bytes
     /// would confuse the agent reading it from disk).
     public static func compressedFilename(_ original: String) -> String {
+        swapExtension(original, to: "jpg")
+    }
+
+    /// Video transcoding emits H.264 MP4, so swap the filename extension to `.mp4`.
+    public static func compressedVideoFilename(_ original: String) -> String {
+        swapExtension(original, to: "mp4")
+    }
+
+    private static func swapExtension(_ original: String, to ext: String) -> String {
         guard let dot = original.lastIndex(of: "."), dot != original.startIndex else {
-            return "\(original).jpg"
+            return "\(original).\(ext)"
         }
-        return "\(original[original.startIndex..<dot]).jpg"
+        return "\(original[original.startIndex..<dot]).\(ext)"
     }
 
     /// `data:<mime>;base64,<...>` — the wire `previewUrl` format (web parity).
