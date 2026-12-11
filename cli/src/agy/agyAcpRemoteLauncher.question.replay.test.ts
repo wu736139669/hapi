@@ -12,6 +12,9 @@ import { createAgyAcpBackend } from './utils/agyAcpBackend';
 
 vi.mock('@/ui/ink/RemoteModeDisplay', () => ({ RemoteModeDisplay: () => null }));
 vi.mock('@/ui/logger', () => ({ logger: { debug: vi.fn(), warn: vi.fn(), info: vi.fn() } }));
+vi.mock('@/codex/utils/buildHapiMcpBridge', () => ({
+    buildHapiMcpBridge: async () => ({ server: { url: 'http://127.0.0.1:0/', stop: () => {} }, mcpServers: {} })
+}));
 
 type Frame = { t: number; direction: string; message: Record<string, unknown> };
 const frames = agyQuestionTurn.frames as Frame[];

@@ -24,6 +24,19 @@ import { generationTimeMs } from '@/agent/generationClock';
 
 vi.mock('@/ui/ink/RemoteModeDisplay', () => ({ RemoteModeDisplay: () => null }));
 vi.mock('@/ui/logger', () => ({ logger: { debug: vi.fn(), warn: vi.fn(), info: vi.fn() } }));
+const mockHapiServerStop = vi.fn();
+const mockBuildHapiMcpBridge = vi.fn(async (..._args: unknown[]) => ({
+    server: { url: 'http://127.0.0.1:41234/', stop: mockHapiServerStop },
+    mcpServers: {
+        hapi: {
+            command: '/usr/local/bin/hapi',
+            args: ['mcp', '--url', 'http://127.0.0.1:41234/', '--tools', 'change_title,display_image']
+        }
+    }
+}));
+vi.mock('@/codex/utils/buildHapiMcpBridge', () => ({
+    buildHapiMcpBridge: (...args: unknown[]) => mockBuildHapiMcpBridge(...args)
+}));
 
 type PromptScript = (onUpdate: (message: AgentMessage) => void) => Promise<void>;
 
@@ -33,6 +46,8 @@ class FakeAgyBackend {
     readonly setModeCalls: string[] = [];
     readonly setModelCalls: string[] = [];
     readonly resumeCalls: string[] = [];
+    readonly newSessionConfigs: Array<{ cwd: string; mcpServers: unknown[] }> = [];
+    readonly resumeSessionConfigs: Array<{ sessionId: string; cwd: string; mcpServers: unknown[] }> = [];
     readonly cancelCalls: string[] = [];
     currentModelId = 'gemini-4-argon-medium';
     resumeError: Error | null = null;
@@ -53,13 +68,15 @@ class FakeAgyBackend {
         return true;
     }
     newSessionError: Error | null = null;
-    async newSession(): Promise<string> {
+    async newSession(config: { cwd: string; mcpServers: unknown[] }): Promise<string> {
         this.calls.push('newSession');
+        this.newSessionConfigs.push(config);
         if (this.newSessionError) throw this.newSessionError;
         return 'agy-conv-new';
     }
-    async resumeSession(config: { sessionId: string }): Promise<string> {
+    async resumeSession(config: { sessionId: string; cwd: string; mcpServers: unknown[] }): Promise<string> {
         this.resumeCalls.push(config.sessionId);
+        this.resumeSessionConfigs.push(config);
         if (this.resumeError) throw this.resumeError;
         return config.sessionId;
     }
@@ -2498,5 +2515,67 @@ describe('AgyAcpRemoteLauncher questions (agy ask_question)', () => {
         } finally {
             rmSync(brainDir, { recursive: true, force: true });
         }
+    });
+
+    it('mounts the HAPI MCP bridge on newSession/resumeSession and stops it on cleanup', async () => {
+        mockBuildHapiMcpBridge.mockClear();
+        mockHapiServerStop.mockClear();
+
+        const { session, queue } = makeSession('agy-conv-existing');
+        const backend = new FakeAgyBackend();
+        const { run } = launch(session, [backend]);
+
+        await vi.waitFor(() => expect(backend.resumeSessionConfigs).toHaveLength(1));
+
+        expect(mockBuildHapiMcpBridge).toHaveBeenCalledTimes(1);
+        expect(mockBuildHapiMcpBridge).toHaveBeenCalledWith(
+            session.client,
+            expect.objectContaining({
+                onChangeTitle: expect.any(Function),
+                skillLookup: { workingDirectory: '/tmp/agy-project', flavor: 'agy' }
+            })
+        );
+        expect(backend.resumeSessionConfigs[0]).toEqual({
+            sessionId: 'agy-conv-existing',
+            cwd: '/tmp/agy-project',
+            mcpServers: [
+                {
+                    name: 'hapi',
+                    command: '/usr/local/bin/hapi',
+                    args: ['mcp', '--url', 'http://127.0.0.1:41234/', '--tools', 'change_title,display_image'],
+                    env: []
+                }
+            ]
+        });
+
+        queue.close();
+        await run;
+        expect(mockHapiServerStop).toHaveBeenCalledTimes(1);
+    });
+
+    it('passes the HAPI MCP bridge to newSession and stops it when backend startup fails', async () => {
+        mockBuildHapiMcpBridge.mockClear();
+        mockHapiServerStop.mockClear();
+
+        const { session } = makeSession();
+        const backend = new FakeAgyBackend();
+        backend.newSessionError = new Error('acp init failed');
+
+        const { run } = launch(session, [backend]);
+        await expect(run).rejects.toThrow(/acp init failed/);
+
+        expect(backend.newSessionConfigs).toHaveLength(1);
+        expect(backend.newSessionConfigs[0]).toEqual({
+            cwd: '/tmp/agy-project',
+            mcpServers: [
+                {
+                    name: 'hapi',
+                    command: '/usr/local/bin/hapi',
+                    args: ['mcp', '--url', 'http://127.0.0.1:41234/', '--tools', 'change_title,display_image'],
+                    env: []
+                }
+            ]
+        });
+        expect(mockHapiServerStop).toHaveBeenCalledTimes(1);
     });
 });

@@ -9,7 +9,8 @@ import { RemoteModeDisplay } from '@/ui/ink/RemoteModeDisplay';
 import { convertAgentMessage } from '@/agent/messageConverter';
 import { GenerationClock } from '@/agent/generationClock';
 import { createAcpSessionTitleSync, registerAcpSessionTitleSync } from '@/agent/acpSessionTitle';
-import type { AgentMessage, FormElicitationRequest, FormElicitationResponse, PermissionRequest, PromptContent } from '@/agent/types';
+import type { AgentMessage, FormElicitationRequest, FormElicitationResponse, McpServerStdio, PermissionRequest, PromptContent } from '@/agent/types';
+import { buildHapiMcpBridge } from '@/codex/utils/buildHapiMcpBridge';
 import type { AcpAvailableCommand, AcpSdkBackend } from '@/agent/backends/acp';
 import { isAcpIndeterminateError } from '@/agent/backends/acp/AcpStdioTransport';
 import { AcpPermissionHandler } from '@/modules/common/permission/AcpPermissionHandler';
@@ -318,6 +319,11 @@ export class AgyAcpRemoteLauncher extends RemoteLauncherBase {
     private hasReceivedAvailableCommands = false;
     private cachedAvailableCommands: AcpAvailableCommand[] = [];
     private readonly availableCommandsWaiters: Array<() => void> = [];
+    /** HAPI MCP bridge HTTP server; mounted into every (re)established session. */
+    private happyServer: { stop: () => void } | null = null;
+    /** ACP form of the HAPI MCP bridge servers (name/command/args/env). */
+    private acpMcpServers: McpServerStdio[] = [];
+    private titleSync: ReturnType<typeof createAcpSessionTitleSync> | null = null;
 
     constructor(session: AgySession, opts: {
         createBackend?: () => AcpSdkBackend;
@@ -382,6 +388,14 @@ export class AgyAcpRemoteLauncher extends RemoteLauncherBase {
             RPC_METHODS.ListSlashCommands,
             async () => await this.handleListSlashCommands()
         );
+        const titleSync = createAcpSessionTitleSync(session.client);
+        this.titleSync = titleSync;
+        const { server: happyServer, mcpServers } = await buildHapiMcpBridge(session.client, {
+            onChangeTitle: () => titleSync.markManualTitle(),
+            skillLookup: { workingDirectory: session.path, flavor: 'agy' }
+        });
+        this.happyServer = happyServer;
+        this.acpMcpServers = toAcpMcpServers(mcpServers);
         try {
             await this.startBackend(session.sessionId);
         } catch (error) {
@@ -610,7 +624,7 @@ export class AgyAcpRemoteLauncher extends RemoteLauncherBase {
             await backend.resumeSession({
                 sessionId: acpSessionId,
                 cwd: this.session.path,
-                mcpServers: []
+                mcpServers: this.acpMcpServers
             });
             const reported = backend.getSessionModelsMetadata(acpSessionId)?.currentModelId ?? null;
             if (reported) this.currentModelId = reported;
@@ -850,7 +864,8 @@ export class AgyAcpRemoteLauncher extends RemoteLauncherBase {
         this.backend = backend;
         this.backendLost = false;
         try {
-            const titleSync = createAcpSessionTitleSync(session.client);
+            const titleSync = this.titleSync ?? createAcpSessionTitleSync(session.client);
+            this.titleSync = titleSync;
             registerAcpSessionTitleSync(backend, session.client, titleSync);
             backend.setAvailableCommandsUpdateListener?.((_sessionId, commands) => {
                 this.recordAvailableCommands(commands);
@@ -873,7 +888,7 @@ export class AgyAcpRemoteLauncher extends RemoteLauncherBase {
                     acpSessionId = await backend.resumeSession({
                         sessionId: resumeSessionId,
                         cwd: session.path,
-                        mcpServers: []
+                        mcpServers: this.acpMcpServers
                     });
                 } catch (error) {
                     logger.warn('[agy-acp] resume failed, starting a new conversation', error);
@@ -884,7 +899,7 @@ export class AgyAcpRemoteLauncher extends RemoteLauncherBase {
                 }
             }
             if (!acpSessionId) {
-                acpSessionId = await backend.newSession({ cwd: session.path, mcpServers: [] });
+                acpSessionId = await backend.newSession({ cwd: session.path, mcpServers: this.acpMcpServers });
                 this.backgroundCommands.length = 0;
                 this.retainedAmbiguousCompletions.length = 0;
                 this.nativeToolNames.clear();
@@ -919,9 +934,8 @@ export class AgyAcpRemoteLauncher extends RemoteLauncherBase {
                 backend,
                 () => this.turnPermissionMode ?? (session.getPermissionMode() as PermissionMode | undefined),
                 {
-                    // agy titles run_command requests with the command line and
-                    // gets no HAPI MCP tools, so the tool-name hints could only
-                    // match command text.
+                    // agy titles run_command requests with the command line, so
+                    // substring tool-name hints could match command text.
                     autoApprovalRules: { alwaysToolNameHints: [], alwaysToolIdHints: [] },
                     autoApproveOnce: true,
                     requiresUser: isAgyQuestionRequest,
@@ -2103,8 +2117,19 @@ export class AgyAcpRemoteLauncher extends RemoteLauncherBase {
         const backend = this.backend;
         this.backend = null;
         await backend?.disconnect();
+        this.happyServer?.stop();
+        this.happyServer = null;
         logger.debug('[agy-acp] cleanup done');
     }
+}
+
+function toAcpMcpServers(config: Record<string, { command: string; args: string[] }>): McpServerStdio[] {
+    return Object.entries(config).map(([name, entry]) => ({
+        name,
+        command: entry.command,
+        args: entry.args,
+        env: []
+    }));
 }
 
 function errorMessage(error: unknown): string {
