@@ -1,7 +1,24 @@
 import AVFoundation
+import HapiClient
 import HapiProtocol
 import Observation
 import UIKit
+
+enum GeneratedMediaProgressFormatter {
+    static func summary(for progress: HTTPDownloadProgress?) -> String? {
+        guard let progress else { return nil }
+        if let expected = progress.expectedBytes, expected > 0 {
+            let percent = Int((min(1, max(0, Double(progress.receivedBytes) / Double(expected))) * 100).rounded())
+            let receivedText = ByteCountFormatter.string(fromByteCount: progress.receivedBytes, countStyle: .file)
+            let expectedText = ByteCountFormatter.string(fromByteCount: expected, countStyle: .file)
+            return "\(percent)% · \(receivedText) / \(expectedText)"
+        }
+        if progress.receivedBytes > 0 {
+            return ByteCountFormatter.string(fromByteCount: progress.receivedBytes, countStyle: .file)
+        }
+        return nil
+    }
+}
 
 enum GeneratedMediaKind {
     case image, video, audio, file
@@ -34,6 +51,7 @@ final class GeneratedMediaPresentation {
     private(set) var file: GeneratedMediaFile?
     private(set) var player: AVPlayer?
     private(set) var isLoading = false
+    private(set) var downloadProgress: HTTPDownloadProgress?
     private(set) var loadFailed = false
     private(set) var playbackUnavailable = false
     @ObservationIgnored private var loadGeneration = UUID()
@@ -50,18 +68,32 @@ final class GeneratedMediaPresentation {
         let generation = UUID()
         loadGeneration = generation
         isLoading = true
+        downloadProgress = HTTPDownloadProgress(receivedBytes: 0, expectedBytes: nil)
         loadFailed = false
         defer {
-            if loadGeneration == generation { isLoading = false }
+            if loadGeneration == generation {
+                isLoading = false
+                downloadProgress = nil
+            }
         }
         do {
             if kind == .image {
-                let image = try await loader.image(for: block.imageId)
+                let image = try await loader.image(for: block.imageId) { [weak self] progress in
+                    guard let self, self.loadGeneration == generation else { return }
+                    self.downloadProgress = progress
+                }
                 try Task.checkCancellation()
                 guard loadGeneration == generation else { return }
                 self.image = image
             } else {
-                let file = try await loader.file(for: block.imageId, fileName: block.fileName, mimeType: block.mimeType)
+                let file = try await loader.file(
+                    for: block.imageId,
+                    fileName: block.fileName,
+                    mimeType: block.mimeType
+                ) { [weak self] progress in
+                    guard let self, self.loadGeneration == generation else { return }
+                    self.downloadProgress = progress
+                }
                 try Task.checkCancellation()
                 if kind == .video || kind == .audio {
                     let asset = AVURLAsset(url: file.url)

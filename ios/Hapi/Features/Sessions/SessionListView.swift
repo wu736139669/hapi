@@ -215,7 +215,8 @@ struct SessionListView: View {
                 filters: model.filters,
                 metrics: metrics,
                 collapseOverrides: collapseOverrides,
-                order: model.order
+                order: model.order,
+                mutedSessionIds: PushCoordinator.shared.mutedSessionIds
             )) {
                 list(snapshot)
             }
@@ -238,10 +239,15 @@ struct SessionListView: View {
         List(selection: selection) {
             if snapshot.searching {
                 Section {
-                    ForEach(snapshot.rows) { row in
-                        equatableRow(row, detail: .projectMachine)
+                    ForEach(Array(snapshot.rows.enumerated()), id: \.element.id) { index, row in
+                        equatableRow(
+                            row,
+                            detail: .projectMachine,
+                            panelPosition: .forIndex(index, count: snapshot.rows.count)
+                        )
                     }
                 }
+                .listSectionSeparator(theme.hasCustomSkin ? .hidden : .automatic)
                 .listSectionSeparator(.hidden, edges: .top)
             } else {
                 ForEach(snapshot.sections) { section in
@@ -250,11 +256,20 @@ struct SessionListView: View {
             }
         }
         .modifier(PlatformSessionListStyle())
+        .scrollContentBackground(theme.hasCustomSkin ? .hidden : .automatic)
+        .background {
+            if theme.hasCustomSkin {
+                HapiCanvasBackground().ignoresSafeArea()
+            }
+        }
         .environment(\.defaultMinListHeaderHeight, 0)
-        // An explicit filter or order change starts at the top. SSE/count/name
-        // changes keep this identity (and the reading position), as does chat
-        // return.
-        .id(ListIdentity(filters: model.filters, order: model.order))
+        .environment(\.defaultMinListRowHeight, theme.hasCustomSkin ? 0 : 44)
+        .listSectionSpacing(theme.hasCustomSkin ? .custom(2) : .default)
+        // An explicit filter, order, or skin change rebuilds the underlying
+        // UICollectionView cleanly so changing listSectionSpacing /
+        // defaultMinListRowHeight / listRowInsets never triggers UIKit's
+        // recursive self-sizing layout assertion.
+        .id(ListIdentity(filters: model.filters, order: model.order, skin: theme.skin))
         .accessibilityIdentifier("home.sessions")
         .overlay {
             if snapshot.rows.isEmpty {
@@ -277,22 +292,31 @@ struct SessionListView: View {
                                 count: bucket.rows.count,
                                 metrics: metrics
                             )
-                            ForEach(bucket.rows) { row in
-                                equatableRow(row, detail: .projectMachine)
+                            ForEach(Array(bucket.rows.enumerated()), id: \.element.id) { index, row in
+                                equatableRow(
+                                    row,
+                                    detail: .projectMachine,
+                                    panelPosition: .forIndex(index, count: bucket.rows.count)
+                                )
                             }
                         }
                     } else if let bucket = section.buckets.first {
                         // One bucket only: the section header already names
                         // the state, so the extra status dot/label is noise.
-                        ForEach(bucket.rows) { row in
-                            equatableRow(row, detail: .projectMachine)
+                        ForEach(Array(bucket.rows.enumerated()), id: \.element.id) { index, row in
+                            equatableRow(
+                                row,
+                                detail: .projectMachine,
+                                panelPosition: .forIndex(index, count: bucket.rows.count)
+                            )
                         }
                     }
                 } else {
-                    ForEach(section.rows) { row in
+                    ForEach(Array(section.rows.enumerated()), id: \.element.id) { index, row in
                         equatableRow(
                             row,
-                            detail: section.kind == .directory ? .worktree : .projectMachine
+                            detail: section.kind == .directory ? .worktree : .projectMachine,
+                            panelPosition: .forIndex(index, count: section.rows.count)
                         )
                     }
                 }
@@ -300,50 +324,51 @@ struct SessionListView: View {
         } header: {
             sectionHeader(section, collapsed: collapsed)
         }
+        .listSectionSeparator(theme.hasCustomSkin ? .hidden : .automatic)
         .listSectionSeparator(.hidden, edges: .top)
     }
 
     /// The List evaluates every row's content (offscreen ones included) on
     /// each list change, so one streaming session cost O(all rows) per
     /// update. Rows compare only what they draw and skip unchanged content.
-    private func equatableRow(_ row: SessionRowUI, detail: SessionRowDetail) -> some View {
-        KeyedContent(key: RowRenderKey(
+    /// List row traits (`listRowInsets`, `listRowSeparator`, `listRowBackground`,
+    /// swipe/context menus) MUST sit outside `EquatableView` (`KeyedContent`)
+    /// so SwiftUI's `List` always honors tight card spacing and hidden dividers.
+    private func equatableRow(
+        _ row: SessionRowUI,
+        detail: SessionRowDetail,
+        panelPosition: HapiPanelPosition
+    ) -> some View {
+        let isMuted = PushCoordinator.shared.isSessionMuted(row.id)
+        return KeyedContent(key: RowRenderKey(
             row: row,
             detail: detail,
             metrics: metrics,
             selectable: selection != nil,
-            theme: theme
+            theme: theme,
+            isMuted: isMuted,
+            panelPosition: panelPosition
         )) {
-            rowCell(row, detail: detail)
+            rowCell(row, detail: detail, isMuted: isMuted, panelPosition: panelPosition)
         }
         .equatable()
-    }
-
-    private func rowCell(_ row: SessionRowUI, detail: SessionRowDetail) -> some View {
-        Group {
-            if selection != nil {
-                NavigationLink(value: row.id) {
-                    rowLabel(row, detail: detail)
-                }
-                .tag(row.id)
-            } else {
-                Button {
-                    onOpenSession(row.id)
-                } label: {
-                    rowLabel(row, detail: detail)
-                }
-                .buttonStyle(.plain)
-            }
-        }
-        .listRowInsets(EdgeInsets(
-            top: metrics.rowVerticalInset,
-            leading: 16,
-            bottom: metrics.rowVerticalInset,
-            trailing: 16
-        ))
-        // Default separator color reads heavy against these rows; the theme
-        // divider is the WeChat-style faint hairline.
-        .listRowSeparatorTint(theme.divider)
+        .listRowInsets(theme.hasCustomSkin
+            ? EdgeInsets(
+                top: 0,
+                leading: 12,
+                bottom: panelPosition.isBottom ? 4 : 0,
+                trailing: 12
+            )
+            : EdgeInsets(
+                top: metrics.rowVerticalInset,
+                leading: 16,
+                bottom: metrics.rowVerticalInset,
+                trailing: 16
+            )
+        )
+        .listRowSeparator(theme.hasCustomSkin ? .hidden : .visible)
+        .listRowSeparatorTint(theme.hasCustomSkin ? .clear : theme.divider)
+        .listRowBackground(theme.hasCustomSkin ? Color.clear : nil)
         .swipeActions(edge: .leading) {
             leadingSwipeActions(row)
         }
@@ -352,6 +377,29 @@ struct SessionListView: View {
         }
         .contextMenu {
             contextMenuActions(row)
+        }
+    }
+
+    private func rowCell(
+        _ row: SessionRowUI,
+        detail: SessionRowDetail,
+        isMuted: Bool,
+        panelPosition: HapiPanelPosition
+    ) -> some View {
+        Group {
+            if selection != nil {
+                NavigationLink(value: row.id) {
+                    rowLabel(row, detail: detail, isMuted: isMuted, panelPosition: panelPosition)
+                }
+                .tag(row.id)
+            } else {
+                Button {
+                    onOpenSession(row.id)
+                } label: {
+                    rowLabel(row, detail: detail, isMuted: isMuted, panelPosition: panelPosition)
+                }
+                .buttonStyle(.plain)
+            }
         }
     }
 
@@ -388,14 +436,23 @@ struct SessionListView: View {
                         .frame(width: 10)
                     sectionIcon(section)
                     sectionTitle(section)
-                        .font(.system(size: metrics.headerSize, weight: .semibold))
+                        .font(.system(
+                            size: metrics.headerSize,
+                            weight: .semibold,
+                            design: theme.hasCustomSkin ? .rounded : .default
+                        ))
                         .lineLimit(1)
-                    Text("(\(section.totalCount))")
-                        .font(.system(size: metrics.headerSize, weight: .regular))
-                        .monospacedDigit()
-                    Spacer(minLength: 0)
+                    if theme.hasCustomSkin {
+                        sectionSkinBadge(section)
+                        Spacer(minLength: 0)
+                    } else {
+                        Text("(\(section.totalCount))")
+                            .font(.system(size: metrics.headerSize, weight: .regular))
+                            .monospacedDigit()
+                        Spacer(minLength: 0)
+                    }
                 }
-                .foregroundStyle(theme.textSecondary)
+                .foregroundStyle(theme.hasCustomSkin ? theme.textPrimary : theme.textSecondary)
                 .textCase(nil)
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .contentShape(Rectangle())
@@ -447,7 +504,62 @@ struct SessionListView: View {
                 .accessibilityLabel(Text("Dissolve Group"))
             }
         }
-        .listRowInsets(EdgeInsets(top: 4, leading: 16, bottom: 4, trailing: 16))
+        .listRowInsets(EdgeInsets(
+            top: theme.hasCustomSkin ? 5 : 4,
+            leading: theme.hasCustomSkin ? 14 : 16,
+            bottom: theme.hasCustomSkin ? 2 : 4,
+            trailing: theme.hasCustomSkin ? 14 : 16
+        ))
+        .listRowBackground(theme.hasCustomSkin ? Color.clear : nil)
+    }
+
+    @ViewBuilder
+    private func sectionSkinBadge(_ section: SessionListSectionUI) -> some View {
+        let isLiveSection = section.kind == .inProgress
+        let liveText: String = switch theme.skin {
+        case .celestialRpg, .forestTales: "✦ \(section.totalCount) LIVE"
+        case .cozyPixel: "◆ \(section.totalCount) LIVE"
+        case .retroPixel: "▸ \(section.totalCount) LIVE"
+        case .sakuraShrine: "✿ \(section.totalCount) LIVE"
+        case .oceanDepths: "≈ \(section.totalCount) LIVE"
+        case .sunsetArcade: "☀ \(section.totalCount) LIVE"
+        case .frostAurora: "❄ \(section.totalCount) LIVE"
+        case .royalObsidian: "♛ \(section.totalCount) LIVE"
+        case .phantomCrimson: "★ \(section.totalCount) LIVE"
+        case .inkWuxia: "❖ \(section.totalCount) LIVE"
+        case .hollowAbyss: "✧ \(section.totalCount) LIVE"
+        case .candySwitch: "♥ \(section.totalCount) LIVE"
+        case .synthwave: "⚡ \(section.totalCount) LIVE"
+        case .vaultPhosphor: "▸ \(section.totalCount) LIVE"
+        case .animePop, .cyberMecha, .eyeCarePaper, .eyeCareSage, .default: "\(section.totalCount) LIVE"
+        }
+        let liveBg: Color = switch theme.skin {
+        case .animePop, .celestialRpg, .cozyPixel, .retroPixel, .inkWuxia, .default:
+            theme.accentSecondary
+        default:
+            theme.accent
+        }
+        let liveFg: Color = (theme.isDark && (
+            theme.skin == .forestTales || theme.skin == .cyberMecha ||
+            theme.skin == .oceanDepths || theme.skin == .frostAurora ||
+            theme.skin == .royalObsidian || theme.skin == .eyeCarePaper ||
+            theme.skin == .eyeCareSage || theme.skin == .hollowAbyss ||
+            theme.skin == .vaultPhosphor
+        ))
+            ? theme.background
+            : Color.white
+        Text(isLiveSection ? liveText : "\(section.totalCount)")
+            .font(.system(size: metrics.headerSize * 0.80, weight: .semibold, design: .rounded))
+            .monospacedDigit()
+            .foregroundStyle(isLiveSection ? liveFg : theme.accent)
+            .padding(.horizontal, isLiveSection ? 8 : 7)
+            .padding(.vertical, 2)
+            .background(
+                isLiveSection
+                    ? liveBg
+                    : theme.accent.opacity(theme.isDark ? 0.16 : 0.11),
+                in: Capsule()
+            )
     }
 
     @ViewBuilder
@@ -544,6 +656,7 @@ struct SessionListView: View {
     /// archives live sessions only; inactive ones are deleted or reopened.
     @ViewBuilder
     private func trailingSwipeActions(_ row: SessionRowUI) -> some View {
+        let isMuted = PushCoordinator.shared.isSessionMuted(row.id)
         if row.summary.active {
             Button {
                 model.archiveSession(sessionId: row.id)
@@ -569,17 +682,76 @@ struct SessionListView: View {
             }
             .tint(.gray)
         }
+        Button {
+            PushCoordinator.shared.toggleSessionMuted(row.id)
+        } label: {
+            Label(
+                isMuted ? "Unmute" : "Mute",
+                systemImage: isMuted ? "bell.fill" : "bell.slash.fill"
+            )
+        }
+        .tint(.purple)
     }
 
-    private func rowLabel(_ row: SessionRowUI, detail: SessionRowDetail) -> some View {
-        SessionRowView(row: row, metrics: metrics, detail: detail)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .contentShape(Rectangle())
+    private func popAccentColor(for row: SessionRowUI) -> Color {
+        if row.presence == .working { return theme.popYellow }
+        if row.status != nil { return theme.accentSecondary }
+        if row.summary.metadata?.lifecycleState == "archived" { return theme.textHint.opacity(0.45) }
+        if row.summary.pinned == true || row.summary.globalPinned == true { return theme.accentSecondary }
+        if row.unread { return theme.accent }
+        let hash = row.id.unicodeScalars.reduce(0) { ($0 &* 31) &+ Int($1.value) }
+        return abs(hash) % 2 == 0 ? theme.accent : theme.popPurple
+    }
+
+    private func rowLabel(
+        _ row: SessionRowUI,
+        detail: SessionRowDetail,
+        isMuted: Bool,
+        panelPosition: HapiPanelPosition
+    ) -> some View {
+        Group {
+            if theme.hasCustomSkin {
+                let accentColor = popAccentColor(for: row)
+                let leadingPad: CGFloat = theme.skin == .animePop ? 13 : 11
+                let dividerLeading = leadingPad + (metrics.iconSize + 6) + metrics.iconSpacing
+                SessionRowView(
+                    row: row,
+                    metrics: metrics,
+                    detail: detail,
+                    isMuted: isMuted,
+                    popAccent: accentColor
+                )
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.leading, leadingPad)
+                .padding(.trailing, 11)
+                .padding(.vertical, 8.5)
+                .hapiGroupedRowChrome(
+                    position: panelPosition,
+                    accentBarColor: accentColor,
+                    isHighlighted: row.presence == .working,
+                    dividerLeadingInset: dividerLeading
+                )
+                .contentShape(Rectangle())
+            } else {
+                SessionRowView(row: row, metrics: metrics, detail: detail, isMuted: isMuted)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .contentShape(Rectangle())
+            }
+        }
     }
 
     @ViewBuilder
     private func contextMenuActions(_ row: SessionRowUI) -> some View {
         let summary = row.summary
+        let isMuted = PushCoordinator.shared.isSessionMuted(row.id)
+        Button {
+            PushCoordinator.shared.toggleSessionMuted(row.id)
+        } label: {
+            Label(
+                isMuted ? "Unmute notifications" : "Mute notifications",
+                systemImage: isMuted ? "bell" : "bell.slash"
+            )
+        }
         if model.isPersonallyPinned(row.id) {
             Button {
                 withAnimation(.easeInOut(duration: 0.2)) {
@@ -759,6 +931,8 @@ private struct RowRenderKey: Equatable {
     let metrics: SessionListMetrics
     let selectable: Bool
     let theme: HapiTheme
+    let isMuted: Bool
+    let panelPosition: HapiPanelPosition
 }
 
 private struct ListRenderKey: Equatable {
@@ -771,6 +945,7 @@ private struct ListRenderKey: Equatable {
     /// header tap appears to do nothing until the next data update.
     let collapseOverrides: [String: Bool]
     let order: SessionListOrder
+    let mutedSessionIds: Set<String>
 }
 
 private struct BucketHeader: View {
@@ -781,18 +956,33 @@ private struct BucketHeader: View {
 
     var body: some View {
         HStack(spacing: 5) {
-            Image(systemName: "circle.fill")
-                .font(.system(size: metrics.bucketDotSize))
-                .foregroundStyle(color)
-            Text(label)
-                .font(.system(size: metrics.bucketLabelSize, weight: .semibold))
-            Text("(\(count))")
-                .font(.system(size: metrics.bucketLabelSize, weight: .regular))
-                .monospacedDigit()
+            HStack(spacing: 5) {
+                Image(systemName: "circle.fill")
+                    .font(.system(size: metrics.bucketDotSize))
+                    .foregroundStyle(color)
+                Text(label)
+                    .font(.system(size: metrics.bucketLabelSize, weight: .semibold, design: theme.hasCustomSkin ? .rounded : .default))
+                Text(theme.hasCustomSkin ? "\(count)" : "(\(count))")
+                    .font(.system(size: metrics.bucketLabelSize, weight: theme.hasCustomSkin ? .medium : .regular))
+                    .monospacedDigit()
+            }
+            .padding(.horizontal, theme.hasCustomSkin ? 8 : 0)
+            .padding(.vertical, theme.hasCustomSkin ? 2 : 0)
+            .background {
+                if theme.hasCustomSkin {
+                    Capsule()
+                        .fill(theme.surface.opacity(theme.isDark ? 0.55 : 0.65))
+                }
+            }
             Spacer(minLength: 0)
         }
         .foregroundStyle(theme.textSecondary)
-        .listRowInsets(EdgeInsets(top: 2, leading: 16, bottom: 2, trailing: 16))
+        .listRowInsets(EdgeInsets(
+            top: theme.hasCustomSkin ? 2 : 2,
+            leading: theme.hasCustomSkin ? 14 : 16,
+            bottom: theme.hasCustomSkin ? 2 : 2,
+            trailing: theme.hasCustomSkin ? 14 : 16
+        ))
         .listRowSeparator(.hidden)
         .listRowBackground(Color.clear)
         .selectionDisabled()
@@ -820,6 +1010,7 @@ private struct BucketHeader: View {
 private struct ListIdentity: Hashable {
     let filters: SessionListFilters
     let order: SessionListOrder
+    let skin: HapiTheme.Skin
 }
 
 struct SessionRowView: View {
@@ -828,6 +1019,8 @@ struct SessionRowView: View {
     let row: SessionRowUI
     let metrics: SessionListMetrics
     let detail: SessionRowDetail
+    var isMuted: Bool = false
+    var popAccent: Color? = nil
 
     var body: some View {
         HStack(alignment: .center, spacing: metrics.iconSpacing) {
@@ -848,8 +1041,8 @@ struct SessionRowView: View {
     /// session state instead of dimming disconnected rows. H5 draws the
     /// brand mark bare on the row — no tile behind it.
     private var agentIcon: some View {
-        AgentFlavorIconView(flavor: row.flavor, size: metrics.iconSize * 0.86)
-            .frame(width: metrics.iconSize, height: metrics.iconSize)
+        AgentFlavorIconView(flavor: row.flavor, size: metrics.iconSize * (theme.hasCustomSkin ? 0.74 : 0.86))
+            .hapiAvatarFrame(size: metrics.iconSize, tint: popAccent, isArchived: isArchived)
             // Archived rows read as clearly inactive: desaturated icon and a
             // quieter title/detail, like the web sidebar's archived treatment.
             .saturation(isArchived ? 0 : 1)
@@ -860,32 +1053,267 @@ struct SessionRowView: View {
             }
     }
 
-    /// Title row: the name plus its attention symbol and shared mark, as on
-    /// the H5 sidebar. The timestamp moved to the second line so a long
-    /// title keeps the width it needs.
+    private var hasTitleBadge: Bool {
+        row.status != nil
+            || row.presence == .working
+            || row.presence == .background
+            || (row.unread && !isArchived)
+    }
+
+    private var badgeFontDesign: Font.Design {
+        switch theme.skin {
+        case .retroPixel, .cyberMecha, .vaultPhosphor: .monospaced
+        default: .rounded
+        }
+    }
+
     private var titleLine: some View {
         HStack(spacing: 6) {
             Text(verbatim: row.title)
-                .font(.system(size: metrics.titleSize, weight: row.unread && !isArchived ? .semibold : .regular))
+                .font(.system(
+                    size: metrics.titleSize,
+                    weight: (row.unread && !isArchived) ? .semibold : (theme.hasCustomSkin ? .medium : .regular),
+                    design: (theme.skin == .animePop || theme.skin == .cozyPixel || theme.skin == .forestTales) ? .rounded : .default
+                ))
                 .foregroundStyle(isArchived ? theme.textSecondary : theme.textPrimary)
                 .lineLimit(1)
             Spacer(minLength: 4)
-            if let status = row.status {
-                Image(systemName: status.symbolName)
-                    .symbolVariant(.none)
-                    .symbolRenderingMode(.monochrome)
-                    .font(.system(size: metrics.detailSize))
-                    .foregroundStyle(attentionColor)
-                    // One slot keeps every attention symbol aligned.
-                    .frame(width: metrics.statusSlotSize, height: metrics.statusSlotSize)
+            if isMuted {
+                Image(systemName: "bell.slash.fill")
+                    .font(.system(size: metrics.detailSize * 0.88))
+                    .foregroundStyle(theme.textSecondary)
                     .fixedSize()
                     .layoutPriority(1)
-                    .accessibilityLabel(statusAccessibilityText(status))
+                    .accessibilityLabel(Text("Notifications muted"))
             }
             if row.shared {
                 SessionSharedBadge(size: metrics.detailSize)
                     .layoutPriority(1)
             }
+            if let status = row.status {
+                attentionBadge(status)
+                    .fixedSize()
+                    .layoutPriority(1)
+            } else if row.presence == .working {
+                skinLiveBadge
+                    .fixedSize()
+                    .layoutPriority(1)
+            } else if row.presence == .background {
+                backgroundJobBadge
+                    .fixedSize()
+                    .layoutPriority(1)
+            } else if row.unread && !isArchived {
+                unreadBadge
+                    .fixedSize()
+                    .layoutPriority(1)
+            } else if theme.hasCustomSkin {
+                TimelineView(.periodic(from: .now, by: 60)) { context in
+                    Text(verbatim: formatRelativeAge(now: context.date, thenEpochMs: row.summary.updatedAt))
+                }
+                .font(.system(size: max(11, metrics.detailSize * 0.92), weight: .regular))
+                .foregroundStyle(isArchived ? theme.textHint : theme.textSecondary)
+                .monospacedDigit()
+                .fixedSize()
+                .layoutPriority(1)
+            }
+        }
+    }
+
+    private func attentionBadge(_ status: SessionRowStatus) -> some View {
+        let label: String = switch status {
+        case .needsApproval(let count):
+            count > 1 ? "! APPROVE \(count)" : "! APPROVE"
+        case .needsReply(let count):
+            count > 1 ? "? REPLY \(count)" : "? REPLY"
+        case .needsAttention(let count):
+            count > 1 ? "! ACTION \(count)" : "! ACTION"
+        }
+        return Text(verbatim: label)
+            .font(.system(size: max(9.5, metrics.detailSize * 0.78), weight: .bold, design: badgeFontDesign))
+            .foregroundStyle(theme.isDark ? Color(hex: 0x1A1205) : Color.white)
+            .padding(.horizontal, 7.5)
+            .padding(.vertical, 2.5)
+            .background(theme.warning, in: Capsule())
+            .accessibilityLabel(statusAccessibilityText(status))
+    }
+
+    private var backgroundJobBadge: some View {
+        let count = row.summary.backgroundTaskCount
+        let label = count > 1 ? "BG \(count)" : "BG"
+        return HStack(spacing: 3) {
+            Image(systemName: "terminal.fill")
+                .font(.system(size: max(8.5, metrics.detailSize * 0.68), weight: .semibold))
+            Text(verbatim: label)
+                .font(.system(size: max(9.5, metrics.detailSize * 0.78), weight: .bold, design: badgeFontDesign))
+        }
+        .foregroundStyle(theme.accent)
+        .padding(.horizontal, 7.5)
+        .padding(.vertical, 2.5)
+        .background(theme.accent.opacity(theme.isDark ? 0.22 : 0.13), in: Capsule())
+        .accessibilityLabel(Text("Background tasks: \(max(count, 1))"))
+    }
+
+    private var unreadBadge: some View {
+        HStack(spacing: 3.5) {
+            Circle()
+                .fill(theme.accent)
+                .frame(width: 5, height: 5)
+            Text(verbatim: "NEW")
+                .font(.system(size: max(9.0, metrics.detailSize * 0.74), weight: .bold, design: badgeFontDesign))
+                .foregroundStyle(theme.accent)
+        }
+        .padding(.horizontal, 7)
+        .padding(.vertical, 2.5)
+        .background(theme.accent.opacity(theme.isDark ? 0.18 : 0.11), in: Capsule())
+        .accessibilityLabel(Text("Unread"))
+    }
+
+    @ViewBuilder
+    private var skinLiveBadge: some View {
+        switch theme.skin {
+        case .celestialRpg:
+            HStack(spacing: 4) {
+                Circle()
+                    .fill(theme.success)
+                    .frame(width: 5.5, height: 5.5)
+                Text(verbatim: "LIVE")
+                    .font(.system(size: max(9.5, metrics.detailSize * 0.78), weight: .bold, design: .rounded))
+                    .foregroundStyle(theme.accent)
+            }
+            .padding(.horizontal, 7.5)
+            .padding(.vertical, 2.5)
+            .background(theme.accent.opacity(theme.isDark ? 0.18 : 0.12), in: Capsule())
+        case .cozyPixel:
+            Text(verbatim: "◆ LIVE")
+                .font(.system(size: max(9.5, metrics.detailSize * 0.78), weight: .bold, design: .rounded))
+                .foregroundStyle(Color.white)
+                .padding(.horizontal, 7.5)
+                .padding(.vertical, 2.5)
+                .background(theme.accentSecondary, in: Capsule())
+        case .retroPixel:
+            Text(verbatim: "▸ LIVE")
+                .font(.system(size: max(9.5, metrics.detailSize * 0.78), weight: .bold, design: .monospaced))
+                .foregroundStyle(Color.white)
+                .padding(.horizontal, 7.5)
+                .padding(.vertical, 2.5)
+                .background(theme.accentSecondary, in: Capsule())
+        case .cyberMecha:
+            Text(verbatim: "LIVE")
+                .font(.system(size: max(9.5, metrics.detailSize * 0.78), weight: .bold, design: .monospaced))
+                .foregroundStyle(theme.isDark ? Color(hex: 0x0B0E14) : Color.white)
+                .padding(.horizontal, 7.5)
+                .padding(.vertical, 2.5)
+                .background(theme.accent, in: Capsule())
+        case .sakuraShrine:
+            Text(verbatim: "✿ LIVE")
+                .font(.system(size: max(9.5, metrics.detailSize * 0.80), weight: .semibold, design: .rounded))
+                .foregroundStyle(Color.white)
+                .padding(.horizontal, 7.5)
+                .padding(.vertical, 2.5)
+                .background(theme.accent, in: Capsule())
+        case .forestTales:
+            Text(verbatim: "✦ LIVE")
+                .font(.system(size: max(9.5, metrics.detailSize * 0.80), weight: .bold, design: .rounded))
+                .foregroundStyle(theme.isDark ? Color(hex: 0x0C1712) : Color.white)
+                .padding(.horizontal, 7.5)
+                .padding(.vertical, 2.5)
+                .background(theme.accent, in: Capsule())
+        case .oceanDepths:
+            Text(verbatim: "≈ LIVE")
+                .font(.system(size: max(9.5, metrics.detailSize * 0.80), weight: .bold, design: .rounded))
+                .foregroundStyle(theme.isDark ? Color(hex: 0x081520) : Color.white)
+                .padding(.horizontal, 7.5)
+                .padding(.vertical, 2.5)
+                .background(theme.accent, in: Capsule())
+        case .sunsetArcade:
+            Text(verbatim: "☀ LIVE")
+                .font(.system(size: max(9.5, metrics.detailSize * 0.80), weight: .bold, design: .rounded))
+                .foregroundStyle(Color.white)
+                .padding(.horizontal, 7.5)
+                .padding(.vertical, 2.5)
+                .background(theme.accent, in: Capsule())
+        case .frostAurora:
+            Text(verbatim: "❄ LIVE")
+                .font(.system(size: max(9.5, metrics.detailSize * 0.80), weight: .bold, design: .rounded))
+                .foregroundStyle(theme.isDark ? Color(hex: 0x0A121F) : Color.white)
+                .padding(.horizontal, 7.5)
+                .padding(.vertical, 2.5)
+                .background(theme.accent, in: Capsule())
+        case .royalObsidian:
+            Text(verbatim: "♛ LIVE")
+                .font(.system(size: max(9.5, metrics.detailSize * 0.80), weight: .bold, design: .rounded))
+                .foregroundStyle(theme.isDark ? Color(hex: 0x100F0E) : Color.white)
+                .padding(.horizontal, 7.5)
+                .padding(.vertical, 2.5)
+                .background(theme.accent, in: Capsule())
+        case .eyeCarePaper, .eyeCareSage:
+            Text(verbatim: "LIVE")
+                .font(.system(size: max(9.5, metrics.detailSize * 0.80), weight: .semibold, design: .rounded))
+                .foregroundStyle(theme.isDark ? theme.background : Color(hex: 0xFAF7F0))
+                .padding(.horizontal, 7.5)
+                .padding(.vertical, 2.5)
+                .background(theme.accent, in: Capsule())
+        case .phantomCrimson:
+            Text(verbatim: "★ LIVE")
+                .font(.system(size: max(9.5, metrics.detailSize * 0.80), weight: .heavy, design: .rounded))
+                .foregroundStyle(Color.white)
+                .padding(.horizontal, 7.5)
+                .padding(.vertical, 2.5)
+                .background(theme.accent, in: Capsule())
+        case .inkWuxia:
+            Text(verbatim: "❖ LIVE")
+                .font(.system(size: max(9.5, metrics.detailSize * 0.80), weight: .semibold, design: .rounded))
+                .foregroundStyle(Color.white)
+                .padding(.horizontal, 7.5)
+                .padding(.vertical, 2.5)
+                .background(theme.accentSecondary, in: Capsule())
+        case .hollowAbyss:
+            Text(verbatim: "✧ LIVE")
+                .font(.system(size: max(9.5, metrics.detailSize * 0.80), weight: .bold, design: .rounded))
+                .foregroundStyle(theme.isDark ? Color(hex: 0x0C1018) : Color.white)
+                .padding(.horizontal, 7.5)
+                .padding(.vertical, 2.5)
+                .background(theme.accent, in: Capsule())
+        case .candySwitch:
+            Text(verbatim: "♥ LIVE")
+                .font(.system(size: max(9.5, metrics.detailSize * 0.80), weight: .bold, design: .rounded))
+                .foregroundStyle(Color.white)
+                .padding(.horizontal, 7.5)
+                .padding(.vertical, 2.5)
+                .background(theme.accent, in: Capsule())
+        case .synthwave:
+            Text(verbatim: "⚡ LIVE")
+                .font(.system(size: max(9.5, metrics.detailSize * 0.80), weight: .heavy, design: .rounded))
+                .foregroundStyle(Color.white)
+                .padding(.horizontal, 7.5)
+                .padding(.vertical, 2.5)
+                .background(theme.accent, in: Capsule())
+        case .vaultPhosphor:
+            Text(verbatim: "▸ LIVE")
+                .font(.system(size: max(9.5, metrics.detailSize * 0.78), weight: .bold, design: .monospaced))
+                .foregroundStyle(theme.isDark ? Color(hex: 0x0A140E) : Color.white)
+                .padding(.horizontal, 7.5)
+                .padding(.vertical, 2.5)
+                .background(theme.accent, in: Capsule())
+        case .animePop:
+            Text(verbatim: "LIVE")
+                .font(.system(size: max(10, metrics.detailSize * 0.82), weight: .heavy, design: .rounded))
+                .foregroundStyle(Color(hex: 0x182238))
+                .padding(.horizontal, 8)
+                .padding(.vertical, 2.5)
+                .background(theme.popYellow, in: Capsule())
+        case .default:
+            HStack(spacing: 4) {
+                Circle()
+                    .fill(theme.success)
+                    .frame(width: 5.5, height: 5.5)
+                Text(verbatim: "LIVE")
+                    .font(.system(size: max(9.5, metrics.detailSize * 0.78), weight: .bold, design: .rounded))
+                    .foregroundStyle(theme.accent)
+            }
+            .padding(.horizontal, 7.5)
+            .padding(.vertical, 2.5)
+            .background(theme.accent.opacity(theme.isDark ? 0.20 : 0.12), in: Capsule())
         }
     }
 
@@ -941,13 +1369,15 @@ struct SessionRowView: View {
             // Unread is a semibold title plus an accent timestamp, not a
             // dot: the presence badge is the row's only dot.
             // Minute ticks redraw only this label, not the list.
-            TimelineView(.periodic(from: .now, by: 60)) { context in
-                Text(verbatim: formatRelativeAge(now: context.date, thenEpochMs: row.summary.updatedAt))
+            if !theme.hasCustomSkin || hasTitleBadge {
+                TimelineView(.periodic(from: .now, by: 60)) { context in
+                    Text(verbatim: formatRelativeAge(now: context.date, thenEpochMs: row.summary.updatedAt))
+                }
+                .font(.system(size: metrics.detailSize, weight: row.unread && !isArchived ? .semibold : .regular))
+                .foregroundStyle(isArchived ? theme.textHint : (row.unread ? theme.link : theme.textSecondary))
+                .monospacedDigit()
+                .fixedSize()
             }
-            .font(.system(size: metrics.detailSize, weight: row.unread && !isArchived ? .semibold : .regular))
-            .foregroundStyle(isArchived ? theme.textHint : (row.unread ? theme.link : theme.textSecondary))
-            .monospacedDigit()
-            .fixedSize()
         }
         .font(.system(size: metrics.detailSize))
         .foregroundStyle(isArchived ? theme.textHint : theme.textSecondary)
@@ -1009,12 +1439,6 @@ struct SessionRowView: View {
         case .worktree:
             return row.worktree
         }
-    }
-
-    // Darker amber keeps thin strokes visible on white without a filled
-    // symbol, background badge or animation competing with the session title.
-    private var attentionColor: Color {
-        theme.isDark ? theme.warning : Color(hex: 0x9A6700)
     }
 
     /// Keep the exact request count available to VoiceOver without adding
@@ -1087,7 +1511,7 @@ struct SessionPresenceBadge: View {
         mark
             .frame(width: size, height: size)
             .padding(2)
-            .background(Circle().fill(theme.background))
+            .background(Circle().fill(theme.hasCustomSkin ? theme.surface : theme.background))
             .accessibilityElement()
             .accessibilityLabel(Text(LocalizedStringKey(presence.titleKey)))
     }

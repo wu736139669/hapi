@@ -179,6 +179,46 @@ describe('IosPushService.sendToNamespace', () => {
         const plaintext = decryptEnvelope(key, transport.requests[0].envelope)
         expect(plaintext).toBe('{"body":"Ready for input","contractVersion":"1","sessionId":"s1","title":"HAPI","type":"ready"}')
     })
+
+    it('skips only devices that muted the target sessionId', async () => {
+        const store = new Store(':memory:')
+        store.fcm.upsertDevice('default', {
+            token: 'tok-muted',
+            platform: 'ios',
+            deviceId: 'iphone-muted',
+            pushKey: Buffer.alloc(32, 1).toString('base64'),
+            mutedSessionIds: ['s-quiet']
+        })
+        store.fcm.upsertDevice('default', {
+            token: 'tok-loud',
+            platform: 'ios',
+            deviceId: 'iphone-loud',
+            pushKey: Buffer.alloc(32, 2).toString('base64'),
+            mutedSessionIds: []
+        })
+
+        const transport = makeTransport(() => 'sent')
+        const service = new IosPushService(transport, store)
+
+        const quietResult = await service.sendToNamespace('default', {
+            type: 'ready',
+            sessionId: 's-quiet',
+            title: 'HAPI',
+            body: 'Done',
+            contractVersion: '1'
+        })
+        expect(quietResult).toEqual({ sent: 1, failed: 0, invalidTokens: [] })
+        expect(transport.requests.map((r) => r.token)).toEqual(['tok-loud'])
+
+        const otherResult = await service.sendToNamespace('default', {
+            type: 'permission-request',
+            sessionId: 's-other',
+            title: 'HAPI',
+            body: 'Approve',
+            contractVersion: '1'
+        })
+        expect(otherResult).toEqual({ sent: 2, failed: 0, invalidTokens: [] })
+    })
 })
 
 describe('buildCollapseId', () => {

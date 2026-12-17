@@ -9,8 +9,26 @@ type DbFcmDeviceRow = {
     platform: string
     device_id: string
     push_key: string | null
+    muted_session_ids: string | null
     created_at: number
     updated_at: number
+}
+
+function parseMutedSessionIds(raw: string | null | undefined): string[] {
+    if (!raw) return []
+    try {
+        const parsed = JSON.parse(raw) as unknown
+        if (!Array.isArray(parsed)) return []
+        return parsed.filter((id): id is string => typeof id === 'string' && id.length > 0)
+    } catch {
+        return []
+    }
+}
+
+function serializeMutedSessionIds(ids: readonly string[] | undefined): string | null {
+    if (!ids || ids.length === 0) return null
+    const unique = Array.from(new Set(ids.filter((id) => typeof id === 'string' && id.length > 0)))
+    return unique.length > 0 ? JSON.stringify(unique) : null
 }
 
 function toStoredFcmDevice(row: DbFcmDeviceRow): StoredFcmDevice {
@@ -21,6 +39,7 @@ function toStoredFcmDevice(row: DbFcmDeviceRow): StoredFcmDevice {
         platform: row.platform as StoredFcmDevice['platform'],
         deviceId: row.device_id,
         pushKey: row.push_key,
+        mutedSessionIds: parseMutedSessionIds(row.muted_session_ids),
         createdAt: row.created_at,
         updatedAt: row.updated_at
     }
@@ -29,15 +48,24 @@ function toStoredFcmDevice(row: DbFcmDeviceRow): StoredFcmDevice {
 export function upsertFcmDevice(
     db: Database,
     namespace: string,
-    device: { token: string; platform: NativeDevicePlatform; deviceId: string; pushKey?: string }
+    device: {
+        token: string
+        platform: NativeDevicePlatform
+        deviceId: string
+        pushKey?: string
+        mutedSessionIds?: string[]
+    }
 ): void {
     const now = Date.now()
+    const hasMutedSessionIds = device.mutedSessionIds !== undefined
     const params = {
         namespace,
         token: device.token,
         platform: device.platform,
         device_id: device.deviceId,
         push_key: device.pushKey ?? null,
+        has_muted_session_ids: hasMutedSessionIds ? 1 : 0,
+        muted_session_ids: hasMutedSessionIds ? serializeMutedSessionIds(device.mutedSessionIds) : null,
         created_at: now,
         updated_at: now
     }
@@ -54,14 +82,18 @@ export function upsertFcmDevice(
 
         db.prepare(`
             INSERT INTO fcm_devices (
-                namespace, token, platform, device_id, push_key, created_at, updated_at
+                namespace, token, platform, device_id, push_key, muted_session_ids, created_at, updated_at
             ) VALUES (
-                @namespace, @token, @platform, @device_id, @push_key, @created_at, @updated_at
+                @namespace, @token, @platform, @device_id, @push_key, @muted_session_ids, @created_at, @updated_at
             )
             ON CONFLICT(namespace, device_id, platform)
             DO UPDATE SET
                 token = excluded.token,
                 push_key = excluded.push_key,
+                muted_session_ids = CASE
+                    WHEN @has_muted_session_ids = 1 THEN excluded.muted_session_ids
+                    ELSE fcm_devices.muted_session_ids
+                END,
                 updated_at = excluded.updated_at
         `).run(params)
     })()

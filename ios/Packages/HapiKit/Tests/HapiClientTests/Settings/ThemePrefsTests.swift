@@ -38,6 +38,21 @@ struct ThemePrefsTests {
         #expect(ThemePrefs(defaults: defaults).mode == .system)
     }
 
+    @Test func themeSkinRoundTripsThroughUserDefaults() throws {
+        let (defaults, suiteName) = try makeDefaults()
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        #expect(ThemePrefs(defaults: defaults).skin == .default)
+
+        for skin in ThemeSkin.allCases {
+            ThemePrefs(defaults: defaults).setSkin(skin)
+            #expect(ThemePrefs(defaults: defaults).skin == skin)
+        }
+
+        defaults.set("unknown-skin", forKey: ThemePrefs.skinKey)
+        #expect(ThemePrefs(defaults: defaults).skin == .default)
+    }
+
     @Test func storageKeysAreStable() {
         // Persisted values — renaming them silently resets user choices.
         #expect(ThemeMode.system.storageKey == "system")

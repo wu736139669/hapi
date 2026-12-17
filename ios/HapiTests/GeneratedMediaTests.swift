@@ -228,6 +228,42 @@ final class GeneratedMediaTests: XCTestCase {
         }
     }
 
+    func testDownloadProgressPublishesDuringFetchAndClearsOnCompletion() async throws {
+        let loader = GeneratedMediaLoader(fetchWithProgress: { _, onProgress in
+            onProgress(HTTPDownloadProgress(receivedBytes: 256_000, expectedBytes: 1_024_000))
+            try await Task.sleep(for: .milliseconds(40))
+            onProgress(HTTPDownloadProgress(receivedBytes: 1_024_000, expectedBytes: 1_024_000))
+            return (Data("fixture".utf8), "application/pdf")
+        })
+        let content = GeneratedMediaPresentation(block: block("application/pdf", name: "doc.pdf"))
+        let loadTask = Task { await content.load(using: loader) }
+
+        var observedFraction: Double?
+        for _ in 0..<40 {
+            if let fraction = content.downloadProgress?.fraction, fraction > 0 {
+                observedFraction = fraction
+                break
+            }
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        await loadTask.value
+
+        XCTAssertNotNil(observedFraction)
+        XCTAssertNil(content.downloadProgress)
+        XCTAssertNotNil(content.file)
+        XCTAssertFalse(content.isLoading)
+    }
+
+    func testProgressFormatterCoversKnownAndUnknownTotals() {
+        XCTAssertNil(GeneratedMediaProgressFormatter.summary(for: nil))
+        XCTAssertNil(GeneratedMediaProgressFormatter.summary(for: HTTPDownloadProgress(receivedBytes: 0, expectedBytes: nil)))
+        let known = GeneratedMediaProgressFormatter.summary(for: HTTPDownloadProgress(receivedBytes: 500_000, expectedBytes: 1_000_000))
+        XCTAssertEqual(known?.hasPrefix("50% · "), true)
+        let unknown = GeneratedMediaProgressFormatter.summary(for: HTTPDownloadProgress(receivedBytes: 500_000, expectedBytes: nil))
+        XCTAssertNotNil(unknown)
+        XCTAssertFalse(unknown?.contains("%") ?? true)
+    }
+
     private func audioBytes() -> Data {
         let samples = 1_600
         var data = Data()

@@ -111,6 +111,62 @@ final class PushCoordinator: NSObject {
     private(set) var registeredHubs: Set<String> = []
     /// Human-readable failure of the latest APNs/registration attempt.
     private(set) var lastRegistrationProblem: String?
+    /// Sessions muted locally on this device (suppresses all alert pushes for this iPhone).
+    private(set) var mutedSessionIds: Set<String>
+
+    private static let mutedSessionsDefaultsKey = "hapi.push.mutedSessionIds.v1"
+
+    override init() {
+        let saved = UserDefaults.standard.stringArray(forKey: Self.mutedSessionsDefaultsKey) ?? []
+        self.mutedSessionIds = Set(saved)
+        super.init()
+    }
+
+    func isSessionMuted(_ sessionId: String) -> Bool {
+        mutedSessionIds.contains(sessionId)
+    }
+
+    func toggleSessionMuted(_ sessionId: String) {
+        setSessionMuted(sessionId, muted: !isSessionMuted(sessionId))
+    }
+
+    func setSessionMuted(_ sessionId: String, muted: Bool) {
+        let changed: Bool
+        if muted {
+            changed = mutedSessionIds.insert(sessionId).inserted
+        } else {
+            changed = mutedSessionIds.remove(sessionId) != nil
+        }
+        guard changed else { return }
+        UserDefaults.standard.set(Array(mutedSessionIds).sorted(), forKey: Self.mutedSessionsDefaultsKey)
+        if muted {
+            removeDeliveredNotifications(forSessionId: sessionId)
+        }
+        if let hubs = environment?.registry.hubs, !hubs.isEmpty {
+            if apnsTokenHex != nil {
+                Task { await self.registerHubs(hubs) }
+            } else {
+                UIApplication.shared.registerForRemoteNotifications()
+            }
+        }
+    }
+
+    private func removeDeliveredNotifications(forSessionId sessionId: String) {
+        let center = UNUserNotificationCenter.current()
+        Task { @MainActor in
+            let delivered = await center.deliveredNotifications()
+            let ids = delivered.compactMap { notification -> String? in
+                guard let payload = self.payload(from: notification.request.content.userInfo),
+                      payload.sessionId == sessionId else {
+                    return nil
+                }
+                return notification.request.identifier
+            }
+            if !ids.isEmpty {
+                center.removeDeliveredNotifications(withIdentifiers: ids)
+            }
+        }
+    }
 
     /// Paired hub origins (for the Settings "x of y" count). Snapshot, not
     /// observable — refreshed whenever the observable fields change.
@@ -268,7 +324,12 @@ final class PushCoordinator: NSObject {
             )
             let api = APIClient(baseURL: url, authManager: auth, performer: environment.performer)
             do {
-                try await api.registerDevice(token: token, deviceId: deviceId, pushKey: pushKey.base64)
+                try await api.registerDevice(
+                    token: token,
+                    deviceId: deviceId,
+                    pushKey: pushKey.base64,
+                    mutedSessionIds: Array(mutedSessionIds).sorted()
+                )
                 registeredHubs.insert(hub)
             } catch {
                 registeredHubs.remove(hub)
@@ -357,10 +418,13 @@ extension PushCoordinator: UNUserNotificationCenterDelegate {
         _ center: UNUserNotificationCenter,
         willPresent notification: UNNotification
     ) async -> UNNotificationPresentationOptions {
-        if let payload = payload(from: notification.request.content.userInfo),
-           let openId = environment?.openChatSessionId(),
-           openId == payload.sessionId {
-            return []
+        if let payload = payload(from: notification.request.content.userInfo) {
+            if isSessionMuted(payload.sessionId) {
+                return []
+            }
+            if let openId = environment?.openChatSessionId(), openId == payload.sessionId {
+                return []
+            }
         }
         return [.banner, .list, .sound]
     }

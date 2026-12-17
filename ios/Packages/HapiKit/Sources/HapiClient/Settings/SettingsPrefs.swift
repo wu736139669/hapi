@@ -38,6 +38,37 @@ public enum ResolvedAppearance: Equatable, Sendable {
     case oled
 }
 
+/// Visual skin choice (orthogonal to light/dark/OLED appearance).
+public enum ThemeSkin: String, CaseIterable, Sendable {
+    case `default` = "default"
+    case animePop = "anime-pop"
+    case celestialRpg = "celestial-rpg"
+    case cozyPixel = "cozy-pixel"
+    case retroPixel = "retro-pixel"
+    case cyberMecha = "cyber-mecha"
+    case sakuraShrine = "sakura-shrine"
+    case forestTales = "forest-tales"
+    case oceanDepths = "ocean-depths"
+    case sunsetArcade = "sunset-arcade"
+    case frostAurora = "frost-aurora"
+    case royalObsidian = "royal-obsidian"
+    case eyeCarePaper = "eye-care-paper"
+    case eyeCareSage = "eye-care-sage"
+    case phantomCrimson = "phantom-crimson"
+    case inkWuxia = "ink-wuxia"
+    case hollowAbyss = "hollow-abyss"
+    case candySwitch = "candy-switch"
+    case synthwave = "synthwave"
+    case vaultPhosphor = "vault-phosphor"
+
+    /// Unknown/corrupt stored values degrade to ``default``.
+    public init(storageKey: String?) {
+        self = storageKey.flatMap(ThemeSkin.init(rawValue:)) ?? .default
+    }
+
+    public var storageKey: String { rawValue }
+}
+
 /// App language choice (web `Locale` twin plus a follow-system default).
 ///
 /// A-M5 wires the selection to an `AppleLanguages` override at the app layer
@@ -75,20 +106,28 @@ public enum AppLanguage: String, CaseIterable, Sendable {
 @MainActor @Observable
 public final class ThemePrefs {
     public private(set) var mode: ThemeMode
+    public private(set) var skin: ThemeSkin
 
     // `let` storage is inert under @Observable (no annotation needed).
     private let defaults: UserDefaults
 
     public static let modeKey = "settings.themeMode"
+    public static let skinKey = "settings.themeSkin"
 
     public init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
         self.mode = ThemeMode(storageKey: defaults.string(forKey: Self.modeKey))
+        self.skin = ThemeSkin(storageKey: defaults.string(forKey: Self.skinKey))
     }
 
     public func setMode(_ mode: ThemeMode) {
         self.mode = mode
         defaults.set(mode.storageKey, forKey: Self.modeKey)
+    }
+
+    public func setSkin(_ skin: ThemeSkin) {
+        self.skin = skin
+        defaults.set(skin.storageKey, forKey: Self.skinKey)
     }
 }
 

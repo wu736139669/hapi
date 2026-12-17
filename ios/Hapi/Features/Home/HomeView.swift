@@ -114,6 +114,7 @@ struct HomeView: View {
         .sheet(isPresented: $model.showAddHub) {
             PairingFlowView(context: .addHub)
                 .macSheetSizing()
+                .hapiSheetAppearance()
         }
         .sheet(isPresented: $showNewSession, onDismiss: { newSessionSeed = nil }) {
             NewSessionView(
@@ -127,10 +128,15 @@ struct HomeView: View {
             }
             .id(newSessionPresentationID)
             .macSheetSizing()
+            .hapiSheetAppearance()
         }
         .sheet(isPresented: $showSettings) {
-            SettingsView(session: session)
-                .macSheetSizing()
+            SettingsView(session: session) { sessionId in
+                showSettings = false
+                openSession(sessionId)
+            }
+            .macSheetSizing()
+            .hapiSheetAppearance()
         }
         .focusedSceneValue(\.homeCommands, HomeCommandActions(
             newSession: { presentNewSession() },

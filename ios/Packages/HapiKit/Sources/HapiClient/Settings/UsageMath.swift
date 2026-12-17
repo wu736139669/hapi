@@ -61,8 +61,16 @@ public enum UsageMath {
 
     /// `cacheReadTokens / inputTokens` as `"37.4%"`; `"0%"` without input.
     public static func cacheHitRate(_ totals: UsageSummaryTotals) -> String {
-        guard totals.inputTokens > 0 else { return "0%" }
-        let percent = Double(totals.cacheReadTokens) * 100 / Double(totals.inputTokens)
+        cacheHitRate(cacheReadTokens: totals.cacheReadTokens, inputTokens: totals.inputTokens)
+    }
+
+    public static func cacheHitRate(_ totals: SessionUsageTotals) -> String {
+        cacheHitRate(cacheReadTokens: totals.cacheReadTokens, inputTokens: totals.inputTokens)
+    }
+
+    public static func cacheHitRate(cacheReadTokens: Int, inputTokens: Int) -> String {
+        guard inputTokens > 0 else { return "0%" }
+        let percent = Double(cacheReadTokens) * 100 / Double(inputTokens)
         return fixed(percent, decimals: 1) + "%"
     }
 

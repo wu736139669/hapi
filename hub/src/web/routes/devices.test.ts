@@ -209,4 +209,54 @@ describe('devices routes', () => {
         expect(unregister.status).toBe(200)
         expect(store.fcm.getDevicesByNamespace('default', ['ios'])).toHaveLength(0)
     })
+
+    it('persists per-device mutedSessionIds, preserves them when omitted, and clears them on empty array', async () => {
+        const store = new Store(':memory:')
+        const app = createApp(store)
+        const headers = await authHeaders()
+        const pushKey = Buffer.alloc(32, 6).toString('base64')
+
+        const first = await app.request('/api/devices/register', {
+            method: 'POST',
+            headers: { ...headers, 'content-type': 'application/json' },
+            body: JSON.stringify({
+                token: 'apns-tok-muted',
+                platform: 'ios',
+                deviceId: 'iphone-muted',
+                pushKey,
+                mutedSessionIds: ['sess-1', 'sess-2', 'sess-1']
+            })
+        })
+        expect(first.status).toBe(200)
+        expect(store.fcm.getDevicesByNamespace('default', ['ios'])[0]?.mutedSessionIds).toEqual(['sess-1', 'sess-2'])
+
+        // Re-registering without mutedSessionIds preserves existing muted list
+        const second = await app.request('/api/devices/register', {
+            method: 'POST',
+            headers: { ...headers, 'content-type': 'application/json' },
+            body: JSON.stringify({
+                token: 'apns-tok-muted',
+                platform: 'ios',
+                deviceId: 'iphone-muted',
+                pushKey
+            })
+        })
+        expect(second.status).toBe(200)
+        expect(store.fcm.getDevicesByNamespace('default', ['ios'])[0]?.mutedSessionIds).toEqual(['sess-1', 'sess-2'])
+
+        // Explicit empty array clears muted sessions
+        const third = await app.request('/api/devices/register', {
+            method: 'POST',
+            headers: { ...headers, 'content-type': 'application/json' },
+            body: JSON.stringify({
+                token: 'apns-tok-muted',
+                platform: 'ios',
+                deviceId: 'iphone-muted',
+                pushKey,
+                mutedSessionIds: []
+            })
+        })
+        expect(third.status).toBe(200)
+        expect(store.fcm.getDevicesByNamespace('default', ['ios'])[0]?.mutedSessionIds).toEqual([])
+    })
 })

@@ -14,6 +14,7 @@ import UniformTypeIdentifiers
 struct ChatView: View {
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.hapiTheme) private var theme
     @State private var model: ChatModel
     /// Adaptive session settings (toolbar gear). The model lives with the
     /// screen: rebuilding it from ChatView's body during streaming churned
@@ -143,15 +144,19 @@ struct ChatView: View {
                 model.focusOutlineItem(id)
             }
             .macSheetSizing()
+            .hapiSheetAppearance()
         }
         .sheet(isPresented: $shareOpen) {
             SessionShareSheet(model: shareModel)
                 .macSheetSizing()
+                .hapiSheetAppearance()
         }
     }
 
     var body: some View {
         content
+            .background(HapiCanvasBackground().ignoresSafeArea())
+            .overlay(alignment: .top) { topEdgeFade }
         // Reconnection must not resize the transcript and trigger its
         // viewport/bottom-follow layout handlers. Keep it below any warning.
         .overlay(alignment: .top) {
@@ -178,28 +183,9 @@ struct ChatView: View {
         .overlay(alignment: .bottom) {
             noticeToast
         }
+        .modifier(RecentPhotoSuggestionOverlay(interactor: model.interactor))
         .safeAreaInset(edge: .bottom, spacing: 0) {
-            VStack(spacing: 0) {
-                PendingQuestionsPanel(
-                    interactor: model.interactor,
-                    requests: model.asyncPendingQuestions,
-                    enabled: model.canAnswerPendingRequests,
-                    targetRequestID: model.pendingQuestionTargetID,
-                    targetToken: model.pendingQuestionTargetToken,
-                    onTargetConsumed: { model.clearPendingQuestionTarget() }
-                )
-                QueuedMessagesBarView(interactor: model.interactor)
-                ChatComposerStatusBar(model: model)
-                ChatComposerView(
-                    interactor: model.interactor,
-                    dictation: model.dictation,
-                    hugsBottomEdge: isFoldedOuterScreen
-                ) { entry, editing in
-                    scratchlistEntry = entry
-                    scratchlistStartsEditing = editing
-                    scratchlistOpen = true
-                }
-            }
+            bottomComposerDock
         }
         .modifier(FoldedTitleMinimization(isActive: isFoldedOuterScreen))
         .modifier(FoldedSystemTitle(
@@ -273,6 +259,15 @@ struct ChatView: View {
                             systemImage: model.conciseMode
                                 ? "rectangle.expand.vertical"
                                 : "rectangle.compress.vertical"
+                        )
+                    }
+                    let isMuted = PushCoordinator.shared.isSessionMuted(sessionId)
+                    Button {
+                        PushCoordinator.shared.toggleSessionMuted(sessionId)
+                    } label: {
+                        Label(
+                            isMuted ? "Unmute notifications" : "Mute notifications",
+                            systemImage: isMuted ? "bell" : "bell.slash"
                         )
                     }
                     Button {
@@ -360,9 +355,12 @@ struct ChatView: View {
             SessionInfoView(
                 header: model.header,
                 sessionId: sessionId,
-                status: headerStatus.label
+                status: headerStatus.label,
+                api: session.api,
+                latestUsage: model.latestUsage
             )
             .macSheetSizing()
+            .hapiSheetAppearance()
         }
         .sheet(isPresented: $scratchlistOpen) {
             ScratchlistView(
@@ -374,6 +372,7 @@ struct ChatView: View {
                 initiallyEditing: scratchlistStartsEditing
             )
             .macSheetSizing()
+            .hapiSheetAppearance()
         }
         .alert("Rename Session", isPresented: $renameOpen) {
             TextField("Session name", text: $renameText)
@@ -446,6 +445,7 @@ struct ChatView: View {
         .sheet(isPresented: $historyOpen) {
             ConversationHistorySheet(model: model)
                 .macSheetSizing()
+                .hapiSheetAppearance()
         }
         .toolPresentations(model: model, session: session, owner: "chat") { path in
             viewerRoute = FileViewerRoute(sessionId: sessionId, path: path, mode: .file)
@@ -515,6 +515,65 @@ struct ChatView: View {
 
     // MARK: - Chrome
 
+    @ViewBuilder
+    private var topEdgeFade: some View {
+        if theme.hasCustomSkin {
+            LinearGradient(
+                colors: [theme.background.opacity(0.95), theme.background.opacity(0.45), .clear],
+                startPoint: .top,
+                endPoint: .bottom
+            )
+            .frame(height: 20)
+            .allowsHitTesting(false)
+        }
+    }
+
+    private var bottomComposerDock: some View {
+        VStack(spacing: 0) {
+            PendingQuestionsPanel(
+                interactor: model.interactor,
+                requests: model.asyncPendingQuestions,
+                enabled: model.canAnswerPendingRequests,
+                targetRequestID: model.pendingQuestionTargetID,
+                targetToken: model.pendingQuestionTargetToken,
+                onTargetConsumed: { model.clearPendingQuestionTarget() }
+            )
+            QueuedMessagesBarView(interactor: model.interactor)
+            ChatComposerStatusBar(model: model) {
+                sessionInfoOpen = true
+            }
+            ChatComposerView(
+                interactor: model.interactor,
+                dictation: model.dictation,
+                hugsBottomEdge: isFoldedOuterScreen
+            ) { entry, editing in
+                scratchlistEntry = entry
+                scratchlistStartsEditing = editing
+                scratchlistOpen = true
+            }
+        }
+        .background {
+            if theme.hasCustomSkin {
+                LinearGradient(
+                    colors: [.clear, theme.background.opacity(0.90), theme.background],
+                    startPoint: .top,
+                    endPoint: .bottom
+                )
+                .ignoresSafeArea(edges: .bottom)
+                .allowsHitTesting(false)
+            }
+        }
+    }
+
+    private var headerTitleFont: Font {
+        switch theme.skin {
+        case .animePop, .cozyPixel, .forestTales:
+            return .system(.headline, design: .rounded)
+        default:
+            return .headline
+        }
+    }
+
     private var headerTitle: some View {
         VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 5) {
@@ -522,8 +581,14 @@ struct ChatView: View {
                     .fill(headerStatus.color)
                     .frame(width: 6, height: 6)
                 Text(model.header.title)
-                    .font(.headline)
+                    .font(headerTitleFont)
                     .lineLimit(1)
+                if PushCoordinator.shared.isSessionMuted(sessionId) {
+                    Image(systemName: "bell.slash.fill")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .accessibilityLabel(Text("Notifications muted"))
+                }
             }
             .accessibilityElement(children: .combine)
             .accessibilityLabel(Text(verbatim: "\(model.header.title), \(headerStatus.label)"))
@@ -721,6 +786,7 @@ private struct ConversationHistorySheet: View {
                     ContentUnavailableView("No History Points", systemImage: "clock.arrow.circlepath")
                 }
             }
+            .hapiScreenSkinBackground()
             .disabled(model.interactor.historyActionPending)
             .navigationTitle("Conversation History")
             .navigationBarTitleDisplayMode(.inline)

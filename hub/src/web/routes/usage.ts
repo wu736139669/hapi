@@ -1,6 +1,7 @@
 import { Hono } from 'hono'
 import { MACHINE_CAPABILITIES } from '@hapi/protocol'
 import type {
+    SessionUsageResponse,
     UsageMachineQuotasEntry,
     UsageQuotasResponse,
     UsageSummaryResponse
@@ -8,7 +9,7 @@ import type {
 import type { WebAppEnv } from '../middleware/auth'
 import type { Store } from '../../store'
 import type { SyncEngine } from '../../sync/syncEngine'
-import { getUsageSummary } from '../../sync/usageService'
+import { getSessionUsage, getUsageSummary } from '../../sync/usageService'
 
 export function createUsageRoutes(
     store: Store,
@@ -41,7 +42,37 @@ export function createUsageRoutes(
                 // A failed refresh leaves the previous snapshot in place.
             }
         }
-        const response: UsageSummaryResponse = getUsageSummary(store, c.get('namespace'), range, timeZone)
+        const includeSessionsQuery = c.req.query('includeSessions')
+        const includeBySession = includeSessionsQuery === '1' || includeSessionsQuery === 'true'
+        const response: UsageSummaryResponse = getUsageSummary(
+            store,
+            c.get('namespace'),
+            range,
+            timeZone,
+            { includeBySession }
+        )
+        c.header('Cache-Control', 'no-store')
+        return c.json(response)
+    })
+
+    app.get('/usage/sessions/:sessionId', async (c) => {
+        const sessionId = c.req.param('sessionId')
+        const namespace = c.get('namespace')
+        const existing = store.sessions.getSession(sessionId)
+        if (existing && existing.namespace !== namespace) {
+            return c.json({ error: 'Session not found' }, 404)
+        }
+        if (!existing && namespace !== 'default') {
+            return c.json({ error: 'Session not found' }, 404)
+        }
+        if (refreshUsage) {
+            try {
+                await refreshUsage()
+            } catch {
+                // Keep previous snapshot on refresh error.
+            }
+        }
+        const response: SessionUsageResponse = getSessionUsage(store, namespace, sessionId)
         c.header('Cache-Control', 'no-store')
         return c.json(response)
     })

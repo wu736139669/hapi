@@ -105,6 +105,8 @@ export type StoredFcmDevice = {
      * null for legacy phone/Wear registrations.
      */
     pushKey: string | null
+    /** Session IDs muted locally on this device (suppresses alert pushes for this device only). */
+    mutedSessionIds: string[]
     createdAt: number
     updatedAt: number
 }

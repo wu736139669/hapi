@@ -16,6 +16,7 @@ import UniformTypeIdentifiers
 /// `@` session/file suggestions.
 struct ChatComposerView: View {
     @Environment(\.hapiTypography) private var typography
+    @Environment(\.hapiTheme) private var theme
     let interactor: ChatInteractor
     /// nil ⇒ dictation unavailable (no controller wired) — mic button hidden.
     var dictation: DictationController?
@@ -53,11 +54,13 @@ struct ChatComposerView: View {
         )
     }
 
-    /// Elevated iOS surface: white in light mode, lifted charcoal in dark
-    /// mode. `secondarySystemBackground` made the whole composer read like a
-    /// grouped form cell instead of a floating iOS control.
+    /// Elevated iOS surface: follows active custom skin's surface when skinned,
+    /// otherwise crisp white in light mode and lifted charcoal in dark mode.
     private var composerSurfaceColor: Color {
-        Color(uiColor: UIColor { traits in
+        if theme.hasCustomSkin {
+            return theme.surface.opacity(theme.isDark ? 0.94 : 0.97)
+        }
+        return Color(uiColor: UIColor { traits in
             traits.userInterfaceStyle == .dark
                 ? UIColor(white: 0.12, alpha: 1)
                 : .white
@@ -221,6 +224,9 @@ struct ChatComposerView: View {
             photoSelection = []
             Task {
                 for item in items {
+                    if let assetId = item.itemIdentifier {
+                        RecentPhotoSuggestionHistory.shared.markConsumed(assetId)
+                    }
                     await ingestPhotoItem(item)
                 }
             }
@@ -303,28 +309,8 @@ struct ChatComposerView: View {
     }
 
     private func handle(_ result: PrepareResult) async {
-        switch result {
-        case .ready(let prepared):
-            if scratchlistMode, let store = interactor.scratchlist {
-                preparingAttachment = true
-                defer { preparingAttachment = false }
-                let limits = await store.limits(sessionId: interactor.sessionId)
-                let existing = interactor.attachments.scratchlistBudget
-                let outcome = await Task.detached(priority: .userInitiated) {
-                    ScratchlistAttachmentImport.prepare(data: prepared.bytes, filename: prepared.filename,
-                        mimeType: prepared.mimeType, existing: existing, limits: limits)
-                }.value
-                switch outcome {
-                case .ready(let attachment):
-                    interactor.attachments.add(PreparedAttachment(filename: attachment.filename, mimeType: attachment.mimeType,
-                        bytes: attachment.data, previewBytes: prepared.previewBytes), toScratchlist: true)
-                case .rejected(let message): interactor.reportScratchlistError(message)
-                }
-            } else { interactor.attachments.add(prepared) }
-        case .tooLarge(let filename, _):
-            interactor.postNotice(String(format: String(localized: "%@ is over the 50 MB upload limit"), filename))
-        case .unreadable(let filename):
-            interactor.postNotice(String(format: String(localized: "Couldn't read %@"), filename))
+        await AttachmentPreparer.ingest(result, into: interactor) { preparing in
+            preparingAttachment = preparing
         }
     }
 
@@ -497,7 +483,10 @@ struct ChatComposerView: View {
     @ViewBuilder
     private func trailingActions(_ composer: ComposerState, attachments: [ComposerAttachmentUI]) -> some View {
         if scratchlistMode, composer.canSteer {
-            Button { interactor.abortSession() } label: {
+            Button {
+                HapiHaptics.medium()
+                interactor.abortSession()
+            } label: {
                 toolGlyph("stop.circle")
             }
             .buttonStyle(.plain)
@@ -572,11 +561,12 @@ struct ChatComposerView: View {
             .accessibilityLabel("Send")
         case .stop:
             Button {
+                HapiHaptics.medium()
                 interactor.abortSession()
             } label: {
                 actionCircle(
-                    background: AnyShapeStyle(.tint),
-                    foreground: AnyShapeStyle(.white)
+                    background: skinActionBackground,
+                    foreground: skinActionForeground
                 ) {
                     Image(systemName: "stop.fill")
                         .font(.system(size: primaryDiameter * 0.36))
@@ -588,6 +578,7 @@ struct ChatComposerView: View {
             let label = sendLabel(enabled: enabled)
             if scheduled {
                 Button {
+                    HapiHaptics.light()
                     interactor.sendMessage()
                 } label: {
                     label
@@ -599,11 +590,13 @@ struct ChatComposerView: View {
                 // Tap sends (queue); long-press opens the deliberate steer intent.
                 Menu {
                     Button("Send & steer into current turn") {
+                        HapiHaptics.medium()
                         interactor.sendMessage(steer: true)
                     }
                 } label: {
                     label
                 } primaryAction: {
+                    HapiHaptics.light()
                     interactor.sendMessage()
                 }
                 .menuStyle(.button)
@@ -611,6 +604,7 @@ struct ChatComposerView: View {
                 .accessibilityLabel("Send — long-press to steer")
             } else {
                 Button {
+                    HapiHaptics.light()
                     interactor.sendMessage()
                 } label: {
                     label
@@ -622,10 +616,41 @@ struct ChatComposerView: View {
         }
     }
 
+    private var skinActionBackground: AnyShapeStyle {
+        switch theme.skin {
+        case .default:
+            return AnyShapeStyle(.tint)
+        case .celestialRpg:
+            return AnyShapeStyle(theme.isDark ? theme.accent : theme.accentSecondary)
+        case .animePop, .cozyPixel, .retroPixel, .cyberMecha, .inkWuxia:
+            return AnyShapeStyle(theme.accentSecondary)
+        default:
+            return AnyShapeStyle(theme.accent)
+        }
+    }
+
+    private var skinActionForeground: AnyShapeStyle {
+        let darkAccentNeedsDarkIcon = theme.isDark && (
+            theme.skin == .celestialRpg ||
+            theme.skin == .forestTales ||
+            theme.skin == .oceanDepths ||
+            theme.skin == .frostAurora ||
+            theme.skin == .royalObsidian ||
+            theme.skin == .eyeCarePaper ||
+            theme.skin == .eyeCareSage ||
+            theme.skin == .hollowAbyss ||
+            theme.skin == .vaultPhosphor
+        )
+        if darkAccentNeedsDarkIcon {
+            return AnyShapeStyle(Color(hex: 0x0B1020))
+        }
+        return AnyShapeStyle(.white)
+    }
+
     private func sendLabel(enabled: Bool) -> some View {
-        actionCircle(
-            background: enabled ? AnyShapeStyle(.tint) : AnyShapeStyle(.fill.tertiary),
-            foreground: enabled ? AnyShapeStyle(.white) : AnyShapeStyle(.secondary)
+        return actionCircle(
+            background: enabled ? skinActionBackground : AnyShapeStyle(.fill.tertiary),
+            foreground: enabled ? skinActionForeground : AnyShapeStyle(.secondary)
         ) {
             Image(systemName: "arrow.up")
                 .font(.system(size: primaryDiameter * 0.47, weight: .semibold))
@@ -662,24 +687,37 @@ struct ChatComposerView: View {
 /// Glass on iOS 26 to match the glass navigation controls, otherwise the
 /// elevated surface with a hairline edge so it separates from white rows.
 private struct ComposerCardSurface: ViewModifier {
+    @Environment(\.hapiTheme) private var theme
     let fill: Color
 
     func body(content: Content) -> some View {
-        let shape = RoundedRectangle(cornerRadius: 20, style: .continuous)
-        if #available(iOS 26.0, *) {
-            // A short pill mostly refracts rather than blurs, so transcript
-            // text would read through the placeholder; a partial surface
-            // keeps the glass edge while damping what shows through.
+        if theme.hasCustomSkin {
+            let shape = RoundedRectangle(cornerRadius: 20, style: .continuous)
             content
-                .background(shape.fill(fill.opacity(0.7)))
+                .background(shape.fill(theme.surface.opacity(theme.isDark ? 0.90 : 0.95)))
                 .clipShape(shape)
-                .glassEffect(.regular, in: shape)
+                .shadow(
+                    color: theme.isDark ? Color.black.opacity(0.28) : Color.black.opacity(0.06),
+                    radius: 8,
+                    y: 2
+                )
         } else {
-            content
-                .background(shape.fill(fill))
-                .clipShape(shape)
-                .overlay(shape.strokeBorder(Color(uiColor: .separator), lineWidth: 0.5))
-                .shadow(color: .black.opacity(0.08), radius: 8, y: 2)
+            let nativeShape = RoundedRectangle(cornerRadius: 20, style: .continuous)
+            if #available(iOS 26.0, *) {
+                // A short pill mostly refracts rather than blurs, so transcript
+                // text would read through the placeholder; a partial surface
+                // keeps the glass edge while damping what shows through.
+                content
+                    .background(nativeShape.fill(fill.opacity(0.7)))
+                    .clipShape(nativeShape)
+                    .glassEffect(.regular, in: nativeShape)
+            } else {
+                content
+                    .background(nativeShape.fill(fill))
+                    .clipShape(nativeShape)
+                    .overlay(nativeShape.strokeBorder(Color(uiColor: .separator), lineWidth: 0.5))
+                    .shadow(color: .black.opacity(0.08), radius: 8, y: 2)
+            }
         }
     }
 }

@@ -29,7 +29,7 @@ struct QuestionToolCard: View {
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(theme.surface, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .hapiCardChrome(cornerRadius: 16, accentBarColor: theme.accentSecondary)
     }
 
     private func summary(details: QuestionToolDetails, state: QuestionCardState) -> some View {

@@ -836,11 +836,12 @@ TEST_RUNNER_HAPI_HOME_CAPTURE=/tmp/hapi-home-review \
 ## Notes
 
 - The `hapicompanion://` URL scheme is registered via `Hapi/Info.plist`,
-  alongside the camera (QR pairing + attachment capture) and microphone
-  (dictation) usage strings; everything else is generated through
-  `GENERATE_INFOPLIST_FILE` + `INFOPLIST_KEY_*` build settings. The modern
-  out-of-process `PhotosPicker` needs **no** photo-library permission, so
-  there is no `NSPhotoLibraryUsageDescription`.
+  alongside the camera (QR pairing + attachment capture), microphone
+  (dictation), and add-only photo library (`NSPhotoLibraryAddUsageDescription`,
+  saving session images/media) usage strings; everything else is generated
+  through `GENERATE_INFOPLIST_FILE` + `INFOPLIST_KEY_*` build settings. The
+  modern out-of-process `PhotosPicker` needs **no** read photo-library
+  permission, so there is no `NSPhotoLibraryUsageDescription`.
 - `run.hapi.app` is the bundle id; signing is `Automatic` and CI builds
   with `CODE_SIGNING_ALLOWED=NO`.
 - CI uses the runner's default Xcode; each job prints `xcodebuild -version`

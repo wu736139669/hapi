@@ -129,6 +129,7 @@ struct PasskeysView: View {
         List {
             content
         }
+        .hapiScreenSkinBackground()
         .navigationTitle("Passkeys")
         .navigationBarTitleDisplayMode(.inline)
         .task { await model.load() }

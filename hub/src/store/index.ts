@@ -633,6 +633,7 @@ export class Store {
                 platform TEXT NOT NULL,
                 device_id TEXT NOT NULL,
                 push_key TEXT,
+                muted_session_ids TEXT,
                 created_at INTEGER NOT NULL,
                 updated_at INTEGER NOT NULL,
                 UNIQUE(namespace, device_id, platform)
@@ -1525,6 +1526,9 @@ export class Store {
         if (columns.length === 0) return
         if (!columns.some((column) => column.name === 'push_key')) {
             this.db.exec('ALTER TABLE fcm_devices ADD COLUMN push_key TEXT')
+        }
+        if (!columns.some((column) => column.name === 'muted_session_ids')) {
+            this.db.exec('ALTER TABLE fcm_devices ADD COLUMN muted_session_ids TEXT')
         }
     }
 

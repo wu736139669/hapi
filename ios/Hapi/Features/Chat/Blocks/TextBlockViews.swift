@@ -59,35 +59,7 @@ struct UserTextBlockView: View {
                 }
                 .padding(.horizontal, 16)
                 .padding(.vertical, 12)
-                .foregroundStyle(theme.textPrimary)
-                .background {
-                    UnevenRoundedRectangle(
-                        topLeadingRadius: 16,
-                        bottomLeadingRadius: 16,
-                        bottomTrailingRadius: 4,
-                        topTrailingRadius: 16,
-                        style: .continuous
-                    )
-                    .fill(theme.surface)
-                }
-                .overlay {
-                    UnevenRoundedRectangle(
-                        topLeadingRadius: 16,
-                        bottomLeadingRadius: 16,
-                        bottomTrailingRadius: 4,
-                        topTrailingRadius: 16,
-                        style: .continuous
-                    )
-                    .stroke(theme.divider, lineWidth: 1)
-                }
-                .clipShape(
-                    .rect(
-                        topLeadingRadius: 16,
-                        bottomLeadingRadius: 16,
-                        bottomTrailingRadius: 4,
-                        topTrailingRadius: 16
-                    )
-                )
+                .hapiUserBubbleChrome()
                 if block.status == "failed" {
                     if let interactions, let retryLocalId = block.localId {
                         Button {
@@ -151,7 +123,8 @@ struct UserTextBlockView: View {
 
 // MARK: - Agent prose
 
-/// Assistant prose: full-width markdown through the shared M2e renderer.
+/// Assistant prose: full-width frameless markdown directly over the skin's
+/// calm tinted canvas for maximum reading comfort.
 struct AgentTextBlockView: View {
     let block: AgentTextBlock
     @Environment(\.openChatMessage) private var openMessage
@@ -209,7 +182,7 @@ struct AgentReasoningBlockView: View {
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(10)
-        .background(theme.surface, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .hapiCardChrome(cornerRadius: 12, accentBarColor: theme.popPurple)
     }
 }
 

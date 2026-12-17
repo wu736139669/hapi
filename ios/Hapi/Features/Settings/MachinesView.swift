@@ -214,6 +214,7 @@ struct MachinesView: View {
                 }
             }
         }
+        .hapiScreenSkinBackground()
         .navigationTitle("Machines")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {

@@ -150,14 +150,14 @@ export function sameSessionSummaryMetadata(
 }
 
 export function isRenderIrrelevantPatch(current: SessionSummary, next: SessionSummary): boolean {
-    return current.contentRevision === next.contentRevision
+    return (current.contentRevision ?? 0) === (next.contentRevision ?? 0)
         && current.readState?.version === next.readState?.version
         && current.active === next.active
         && current.thinking === next.thinking
         && current.updatedAt === next.updatedAt
         && current.lastUserMessageAt === next.lastUserMessageAt
         && current.backgroundTaskCount === next.backgroundTaskCount
-        && current.derivedToolWork === next.derivedToolWork
+        && Boolean(current.derivedToolWork) === Boolean(next.derivedToolWork)
         && current.attachedJob?.key === next.attachedJob?.key
         && current.attachedJob?.label === next.attachedJob?.label
         && current.attachedJob?.status === next.attachedJob?.status
@@ -513,196 +513,214 @@ export function useSSE(options: {
         }
 
         const upsertSessionSummary = (session: Session) => {
-            queryClient.setQueryData<SessionsResponse | undefined>(queryKeys.sessions, (previous) => {
-                if (!previous) {
-                    return previous
-                }
+            if (queryClient.getQueryState(queryKeys.sessions)?.isInvalidated) {
+                return
+            }
+            const previous = queryClient.getQueryData<SessionsResponse>(queryKeys.sessions)
+            if (!previous) {
+                return
+            }
 
-                const existingIndex = previous.sessions.findIndex((item) => item.id === session.id)
-                const existing = existingIndex >= 0 ? previous.sessions[existingIndex] : undefined
-                const summary = {
-                    ...toSessionSummary(session),
-                    attachedJob: existing?.attachedJob ?? null,
-                    attachedJobUpdatedAt: existing?.attachedJobUpdatedAt ?? 0,
-                    contentRevision: Math.max(existing?.contentRevision ?? 0, session.contentRevision ?? 0),
-                    readState: mergeReadState(existing?.readState, session.readState),
-                    lastUserMessageAt: session.lastUserMessageAt === undefined
-                        ? existing?.lastUserMessageAt
-                        : Math.max(existing?.lastUserMessageAt ?? 0, session.lastUserMessageAt),
-                    futureScheduledMessageCount: existing?.futureScheduledMessageCount ?? 0,
-                    nextScheduledAt: existing?.nextScheduledAt ?? null
-                }
-                const nextSessions = previous.sessions.slice()
-                if (existingIndex >= 0) {
-                    nextSessions[existingIndex] = summary
-                } else {
-                    nextSessions.push(summary)
-                }
-                nextSessions.sort(compareSessionSummaries)
-                return { ...previous, sessions: nextSessions }
-            })
+            const existingIndex = previous.sessions.findIndex((item) => item.id === session.id)
+            const existing = existingIndex >= 0 ? previous.sessions[existingIndex] : undefined
+            const summary = {
+                ...toSessionSummary(session),
+                attachedJob: existing?.attachedJob ?? null,
+                attachedJobUpdatedAt: existing?.attachedJobUpdatedAt ?? 0,
+                contentRevision: Math.max(existing?.contentRevision ?? 0, session.contentRevision ?? 0),
+                readState: mergeReadState(existing?.readState, session.readState),
+                lastUserMessageAt: session.lastUserMessageAt === undefined
+                    ? existing?.lastUserMessageAt
+                    : Math.max(existing?.lastUserMessageAt ?? 0, session.lastUserMessageAt),
+                futureScheduledMessageCount: existing?.futureScheduledMessageCount ?? 0,
+                nextScheduledAt: existing?.nextScheduledAt ?? null
+            }
+            const nextSessions = previous.sessions.slice()
+            if (existingIndex >= 0) {
+                nextSessions[existingIndex] = summary
+            } else {
+                nextSessions.push(summary)
+            }
+            nextSessions.sort(compareSessionSummaries)
+            queryClient.setQueryData<SessionsResponse>(queryKeys.sessions, { ...previous, sessions: nextSessions })
         }
 
         const patchSessionSummary = (sessionId: string, patch: SessionPatch): boolean => {
-            let patched = false
-            queryClient.setQueryData<SessionsResponse | undefined>(queryKeys.sessions, (previous) => {
-                if (!previous) {
-                    return previous
-                }
+            const previous = queryClient.getQueryData<SessionsResponse>(queryKeys.sessions)
+            if (!previous) {
+                return false
+            }
+            // Do not call setQueryData while the list is invalidated: TanStack
+            // Query unconditionally clears isInvalidated and resets dataUpdatedAt
+            // on every setQueryData call (even when returning the unchanged ref).
+            if (queryClient.getQueryState(queryKeys.sessions)?.isInvalidated) {
+                return true
+            }
 
-                const nextSessions = previous.sessions.slice()
-                const index = nextSessions.findIndex((item) => item.id === sessionId)
-                if (index < 0) {
-                    return previous
-                }
+            const index = previous.sessions.findIndex((item) => item.id === sessionId)
+            if (index < 0) {
+                return false
+            }
 
-                const current = nextSessions[index]
-                if (!current) {
-                    return previous
-                }
+            const current = previous.sessions[index]
+            if (!current) {
+                return false
+            }
 
-                const nextSummary: SessionSummary = {
-                    ...current,
-                    contentRevision: Math.max(current.contentRevision ?? 0, patch.contentRevision ?? 0),
-                    readState: mergeReadState(current.readState, patch.readState),
-                    active: patch.active ?? current.active,
-                    thinking: patch.thinking ?? current.thinking,
-                    activeAt: patch.activeAt ?? current.activeAt,
-                    // Monotonic: stale versioned-patch replays can carry an
-                    // older updatedAt; never move the list clock backward.
-                    updatedAt: patch.updatedAt !== undefined
-                        ? Math.max(current.updatedAt, patch.updatedAt)
-                        : current.updatedAt,
-                    lastUserMessageAt: patch.lastUserMessageAt !== undefined
-                        ? Math.max(current.lastUserMessageAt ?? 0, patch.lastUserMessageAt)
-                        : current.lastUserMessageAt,
-                    backgroundTaskCount: Object.prototype.hasOwnProperty.call(patch, 'backgroundTaskCount')
-                        ? patch.backgroundTaskCount ?? 0
-                        : current.backgroundTaskCount,
-                    derivedToolWork: Object.prototype.hasOwnProperty.call(patch, 'derivedToolWork')
-                        ? patch.derivedToolWork === true
-                        : current.derivedToolWork === true,
-                    attachedJob: current.attachedJob ?? null,
-                    attachedJobUpdatedAt: current.attachedJobUpdatedAt ?? 0,
-                    model: Object.prototype.hasOwnProperty.call(patch, 'model') ? patch.model ?? null : current.model,
-                    modelReasoningEffort: Object.prototype.hasOwnProperty.call(patch, 'modelReasoningEffort')
-                        ? patch.modelReasoningEffort ?? null
-                        : current.modelReasoningEffort,
-                    effort: Object.prototype.hasOwnProperty.call(patch, 'effort') ? patch.effort ?? null : current.effort
-                }
+            const nextSummary: SessionSummary = {
+                ...current,
+                contentRevision: Math.max(current.contentRevision ?? 0, patch.contentRevision ?? 0),
+                readState: mergeReadState(current.readState, patch.readState),
+                active: patch.active ?? current.active,
+                thinking: patch.thinking ?? current.thinking,
+                activeAt: patch.activeAt ?? current.activeAt,
+                // Monotonic: stale versioned-patch replays can carry an
+                // older updatedAt; never move the list clock backward.
+                updatedAt: patch.updatedAt !== undefined
+                    ? Math.max(current.updatedAt, patch.updatedAt)
+                    : current.updatedAt,
+                lastUserMessageAt: patch.lastUserMessageAt !== undefined
+                    ? Math.max(current.lastUserMessageAt ?? 0, patch.lastUserMessageAt)
+                    : current.lastUserMessageAt,
+                backgroundTaskCount: Object.prototype.hasOwnProperty.call(patch, 'backgroundTaskCount')
+                    ? patch.backgroundTaskCount ?? 0
+                    : current.backgroundTaskCount,
+                derivedToolWork: Object.prototype.hasOwnProperty.call(patch, 'derivedToolWork')
+                    ? patch.derivedToolWork === true
+                    : current.derivedToolWork === true,
+                attachedJob: current.attachedJob ?? null,
+                attachedJobUpdatedAt: current.attachedJobUpdatedAt ?? 0,
+                model: Object.prototype.hasOwnProperty.call(patch, 'model') ? patch.model ?? null : current.model,
+                modelReasoningEffort: Object.prototype.hasOwnProperty.call(patch, 'modelReasoningEffort')
+                    ? patch.modelReasoningEffort ?? null
+                    : current.modelReasoningEffort,
+                effort: Object.prototype.hasOwnProperty.call(patch, 'effort') ? patch.effort ?? null : current.effort
+            }
 
-                // Gate versioned fields against THIS summary's watermarks —
-                // not the detail query. Global SSE covers every session;
-                // requiring detail would force O(N) /sessions invalidation.
-                // teamState is a summary no-op (not rendered on the list).
-                if (patch.todos !== undefined && patch.todos.version >= current.todosUpdatedAt) {
-                    nextSummary.todoProgress = computeTodoProgress(patch.todos.value)
-                    nextSummary.todosUpdatedAt = patch.todos.version
-                }
-                if (patch.agentState !== undefined && patch.agentState.version >= current.agentStateVersion) {
-                    nextSummary.pendingRequestsCount = computePendingRequestsCount(patch.agentState.value)
-                    nextSummary.pendingRequestKinds = computePendingRequestKinds(patch.agentState.value)
-                    nextSummary.pendingRequests = computePendingRequests(patch.agentState.value, nextSummary.updatedAt)
-                    nextSummary.agentStateVersion = patch.agentState.version
-                }
-                if (patch.metadata !== undefined && patch.metadata.version >= current.metadataVersion) {
-                    nextSummary.metadata = toSessionSummaryMetadata(patch.metadata.value)
-                    nextSummary.metadataVersion = patch.metadata.version
-                }
-                if (
-                    patch.attachedJob !== undefined
-                    && isNewerVersionedPatch(
-                        patch.attachedJob.version,
-                        current.attachedJobUpdatedAt ?? 0
-                    )
-                ) {
-                    nextSummary.attachedJob = patch.attachedJob.value
-                    nextSummary.attachedJobUpdatedAt = patch.attachedJob.version
-                }
+            // Gate versioned fields against THIS summary's watermarks —
+            // not the detail query. Global SSE covers every session;
+            // requiring detail would force O(N) /sessions invalidation.
+            // teamState is a summary no-op (not rendered on the list).
+            if (patch.todos !== undefined && patch.todos.version >= current.todosUpdatedAt) {
+                nextSummary.todoProgress = computeTodoProgress(patch.todos.value)
+                nextSummary.todosUpdatedAt = patch.todos.version
+            }
+            if (patch.agentState !== undefined && patch.agentState.version >= current.agentStateVersion) {
+                nextSummary.pendingRequestsCount = computePendingRequestsCount(patch.agentState.value)
+                nextSummary.pendingRequestKinds = computePendingRequestKinds(patch.agentState.value)
+                nextSummary.pendingRequests = computePendingRequests(patch.agentState.value, nextSummary.updatedAt)
+                nextSummary.agentStateVersion = patch.agentState.version
+            }
+            if (patch.metadata !== undefined && patch.metadata.version >= current.metadataVersion) {
+                nextSummary.metadata = toSessionSummaryMetadata(patch.metadata.value)
+                nextSummary.metadataVersion = patch.metadata.version
+            }
+            if (
+                patch.attachedJob !== undefined
+                && isNewerVersionedPatch(
+                    patch.attachedJob.version,
+                    current.attachedJobUpdatedAt ?? 0
+                )
+            ) {
+                nextSummary.attachedJob = patch.attachedJob.value
+                nextSummary.attachedJobUpdatedAt = patch.attachedJob.version
+            }
 
-                patched = true
-                // The keep-alive patch repeats every field every ~10s per active
-                // session, and `activeAt` is the only one that actually moves.
-                // Nothing renders `activeAt`, so writing a new object for it just
-                // hands React Query a fresh reference and re-renders the list.
-                if (isRenderIrrelevantPatch(current, nextSummary)) {
-                    return previous
-                }
-                nextSessions[index] = nextSummary
-                nextSessions.sort(compareSessionSummaries)
-                return { ...previous, sessions: nextSessions }
-            })
-            return patched
+            // The keep-alive patch repeats every field every ~10s per active
+            // session, and `activeAt` is the only one that actually moves.
+            // Skip setQueryData entirely so we neither re-render the list nor
+            // bump dataUpdatedAt / clear isInvalidated on no-op keep-alives.
+            if (isRenderIrrelevantPatch(current, nextSummary)) {
+                return true
+            }
+            const nextSessions = previous.sessions.slice()
+            nextSessions[index] = nextSummary
+            nextSessions.sort(compareSessionSummaries)
+            queryClient.setQueryData<SessionsResponse>(queryKeys.sessions, { ...previous, sessions: nextSessions })
+            return true
         }
 
         const patchSessionDetail = (sessionId: string, patch: SessionPatch): boolean => {
-            let patched = false
-            queryClient.setQueryData<SessionResponse | undefined>(queryKeys.session(sessionId), (previous) => {
-                if (!previous?.session) {
-                    return previous
-                }
-                patched = true
-                const nextSession = applySessionDetailPatch(previous.session, patch)
-                if (!nextSession) {
-                    return previous
-                }
-                return {
-                    ...previous,
-                    session: nextSession
-                }
+            const queryKey = queryKeys.session(sessionId)
+            const previous = queryClient.getQueryData<SessionResponse>(queryKey)
+            if (!previous?.session) {
+                return false
+            }
+            // Preserve invalidation on stale/gap-invalidated detail entries:
+            // calling setQueryData for a partial patch (or even returning the
+            // unchanged ref on a keep-alive) clears isInvalidated and resets
+            // dataUpdatedAt, suppressing the deferred REST refetch on remount
+            // and leaving missed agentState/metadata (e.g. pending questions)
+            // frozen forever.
+            if (queryClient.getQueryState(queryKey)?.isInvalidated) {
+                return true
+            }
+            const nextSession = applySessionDetailPatch(previous.session, patch)
+            if (!nextSession) {
+                return true
+            }
+            queryClient.setQueryData<SessionResponse>(queryKey, {
+                ...previous,
+                session: nextSession
             })
-            return patched
+            return true
         }
 
         const removeSessionSummary = (sessionId: string) => {
-            queryClient.setQueryData<SessionsResponse | undefined>(queryKeys.sessions, (previous) => {
-                if (!previous) {
-                    return previous
-                }
-                const nextSessions = previous.sessions.filter((item) => item.id !== sessionId)
-                if (nextSessions.length === previous.sessions.length) {
-                    return previous
-                }
-                return { ...previous, sessions: nextSessions }
-            })
+            if (queryClient.getQueryState(queryKeys.sessions)?.isInvalidated) {
+                return
+            }
+            const previous = queryClient.getQueryData<SessionsResponse>(queryKeys.sessions)
+            if (!previous) {
+                return
+            }
+            const nextSessions = previous.sessions.filter((item) => item.id !== sessionId)
+            if (nextSessions.length === previous.sessions.length) {
+                return
+            }
+            queryClient.setQueryData<SessionsResponse>(queryKeys.sessions, { ...previous, sessions: nextSessions })
         }
 
         const upsertMachine = (machine: Machine) => {
-            queryClient.setQueryData<MachinesResponse | undefined>(queryKeys.machines, (previous) => {
-                if (!previous) {
-                    return previous
-                }
+            if (queryClient.getQueryState(queryKeys.machines)?.isInvalidated) {
+                return
+            }
+            const previous = queryClient.getQueryData<MachinesResponse>(queryKeys.machines)
+            if (!previous) {
+                return
+            }
 
-                const nextMachines = previous.machines.slice()
-                const index = nextMachines.findIndex((item) => item.id === machine.id)
-                if (!machine.active) {
-                    if (index >= 0) {
-                        nextMachines.splice(index, 1)
-                        return { ...previous, machines: nextMachines }
-                    }
-                    return previous
-                }
-
+            const nextMachines = previous.machines.slice()
+            const index = nextMachines.findIndex((item) => item.id === machine.id)
+            if (!machine.active) {
                 if (index >= 0) {
-                    nextMachines[index] = machine
-                } else {
-                    nextMachines.push(machine)
+                    nextMachines.splice(index, 1)
+                    queryClient.setQueryData<MachinesResponse>(queryKeys.machines, { ...previous, machines: nextMachines })
                 }
-                return { ...previous, machines: nextMachines }
-            })
+                return
+            }
+
+            if (index >= 0) {
+                nextMachines[index] = machine
+            } else {
+                nextMachines.push(machine)
+            }
+            queryClient.setQueryData<MachinesResponse>(queryKeys.machines, { ...previous, machines: nextMachines })
         }
 
         const removeMachine = (machineId: string) => {
-            queryClient.setQueryData<MachinesResponse | undefined>(queryKeys.machines, (previous) => {
-                if (!previous) {
-                    return previous
-                }
-                const nextMachines = previous.machines.filter((item) => item.id !== machineId)
-                if (nextMachines.length === previous.machines.length) {
-                    return previous
-                }
-                return { ...previous, machines: nextMachines }
-            })
+            if (queryClient.getQueryState(queryKeys.machines)?.isInvalidated) {
+                return
+            }
+            const previous = queryClient.getQueryData<MachinesResponse>(queryKeys.machines)
+            if (!previous) {
+                return
+            }
+            const nextMachines = previous.machines.filter((item) => item.id !== machineId)
+            if (nextMachines.length === previous.machines.length) {
+                return
+            }
+            queryClient.setQueryData<MachinesResponse>(queryKeys.machines, { ...previous, machines: nextMachines })
         }
 
         const handleSyncEvent = (event: SyncEvent) => {

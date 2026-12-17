@@ -1,4 +1,4 @@
-import type { UsageSummaryBucket, UsageSummaryResponse } from '@hapi/protocol/apiTypes'
+import type { SessionUsageResponse, UsageSummaryBucket, UsageSummaryResponse } from '@hapi/protocol/apiTypes'
 import type { UsageEvent } from '../store/usage'
 import type { Store } from '../store'
 import { legacyCodexThreads, usageSourceLedgerId, type UsageSource } from '../store/usageSources'
@@ -147,7 +147,7 @@ export function getUsageSummary(
     namespace: string,
     range: string | undefined,
     timeZone: string = 'UTC',
-    options: { includeBySession?: boolean } = {}
+    options: { includeBySession?: boolean; filterSessionId?: string } = {}
 ): UsageSummaryResponse {
     const sessions = store.sessions.getSessionsByNamespace(namespace)
     // New messages are indexed on insertion. Backfill history from older hubs
@@ -200,6 +200,7 @@ export function getUsageSummary(
             reconciledSessions.add(`${source.sessionId}|${source.agent}`)
         }
     }
+    const filterSessionKey = options.filterSessionId ? canonicalSession(options.filterSessionId) : null
     const isInRange = (event: UsageEvent) => (from === null || event.createdAt >= from) && event.createdAt <= now
 
     const totals = emptyTotals()
@@ -283,6 +284,8 @@ export function getUsageSummary(
             cacheReadTokens = 0
             cacheCreationTokens = 0
         }
+        const sessionKey = canonicalSession(event.sessionId)
+        if (filterSessionKey !== null && sessionKey !== filterSessionKey) continue
         addTotals(totals, inputTokens, outputTokens, cacheReadTokens, cacheCreationTokens)
         const eventDayKey = dayKey(event.createdAt, dayFormatter)
         const dailyTotals = daily.get(eventDayKey) ?? emptyTotals()
@@ -295,7 +298,6 @@ export function getUsageSummary(
         const modelTotals = byModel.get(modelKey) ?? emptyTotals()
         addTotals(modelTotals, inputTokens, outputTokens, cacheReadTokens, cacheCreationTokens)
         byModel.set(modelKey, modelTotals)
-        const sessionKey = canonicalSession(event.sessionId)
         const sessionTotals = bySession.get(sessionKey) ?? emptyTotals()
         addTotals(sessionTotals, inputTokens, outputTokens, cacheReadTokens, cacheCreationTokens)
         bySession.set(sessionKey, sessionTotals)
@@ -309,8 +311,12 @@ export function getUsageSummary(
     const fromDayKey = from === null ? null : dayKey(from, dayFormatter)
     const nowDayKey = dayKey(now, dayFormatter)
     for (const row of reconciledRows) {
-        if (fromDayKey !== null && row.day < fromDayKey) continue
-        if (row.day > nowDayKey) continue
+        if (fromDayKey !== null) {
+            if (row.day < fromDayKey) continue
+            if (row.day > nowDayKey) continue
+        }
+        const sessionKey = canonicalSession(row.sessionId)
+        if (filterSessionKey !== null && sessionKey !== filterSessionKey) continue
         addTotals(totals, row.inputTokens, row.outputTokens, row.cacheReadTokens, row.cacheCreationTokens, row.requests)
         const dailyTotals = daily.get(row.day) ?? emptyTotals()
         addTotals(dailyTotals, row.inputTokens, row.outputTokens, row.cacheReadTokens, row.cacheCreationTokens, row.requests)
@@ -321,7 +327,6 @@ export function getUsageSummary(
         const modelTotals = byModel.get(row.model) ?? emptyTotals()
         addTotals(modelTotals, row.inputTokens, row.outputTokens, row.cacheReadTokens, row.cacheCreationTokens, row.requests)
         byModel.set(row.model, modelTotals)
-        const sessionKey = canonicalSession(row.sessionId)
         const sessionTotals = bySession.get(sessionKey) ?? emptyTotals()
         addTotals(sessionTotals, row.inputTokens, row.outputTokens, row.cacheReadTokens, row.cacheCreationTokens, row.requests)
         bySession.set(sessionKey, sessionTotals)
@@ -342,5 +347,22 @@ export function getUsageSummary(
         byModel: sortBuckets(byModel),
         ...(options.includeBySession ? { bySession: sortBuckets(bySession) } : {}),
         updatedAt: now
+    }
+}
+
+export function getSessionUsage(
+    store: Store,
+    namespace: string,
+    sessionId: string
+): SessionUsageResponse {
+    const summary = getUsageSummary(store, namespace, 'all', 'UTC', {
+        filterSessionId: sessionId
+    })
+    const { sessions: _sessions, ...totals } = summary.totals
+    return {
+        sessionId,
+        totals,
+        byModel: summary.byModel,
+        updatedAt: summary.updatedAt
     }
 }

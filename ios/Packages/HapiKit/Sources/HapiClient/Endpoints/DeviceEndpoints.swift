@@ -18,13 +18,15 @@ extension APIClient {
         token: String,
         deviceId: String,
         pushKey: String,
-        platform: String = "ios"
+        platform: String = "ios",
+        mutedSessionIds: [String]? = nil
     ) async throws {
         struct DeviceRegisterRequest: Encodable {
             let token: String
             let platform: String
             let deviceId: String
             let pushKey: String
+            let mutedSessionIds: [String]?
         }
         try await requestVoid(
             .post,
@@ -33,7 +35,8 @@ extension APIClient {
                 token: token,
                 platform: platform,
                 deviceId: deviceId,
-                pushKey: pushKey
+                pushKey: pushKey,
+                mutedSessionIds: mutedSessionIds
             )
         )
     }

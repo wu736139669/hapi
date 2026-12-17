@@ -97,7 +97,7 @@ struct ToolGroupBlockView: View {
         }
         .buttonStyle(.plain)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(theme.surface, in: RoundedRectangle(cornerRadius: 12))
+        .hapiCardChrome(cornerRadius: 12)
         .accessibilityHint("View tool group")
         .accessibilityIdentifier("tool-group-\(presentation.id)")
     }

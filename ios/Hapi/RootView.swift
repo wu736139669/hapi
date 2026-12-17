@@ -16,6 +16,10 @@ struct RootView: View {
 
     var body: some View {
         @Bindable var model = model
+        let resolvedTheme = themePrefs.mode.hapiTheme(
+            systemColorScheme: colorScheme,
+            skin: themePrefs.skin
+        )
         Group {
             switch model.state {
             case .unpaired:
@@ -66,12 +70,13 @@ struct RootView: View {
         .background(MacWindowConfigurator())
         .hapiTypography()
         .environment(\.hapiCodeFontSize, CGFloat(displayPrefs.codeFontSize))
-        .hapiTheme(themePrefs.mode.hapiTheme(systemColorScheme: colorScheme))
+        .hapiTheme(resolvedTheme)
+        .tint(resolvedTheme.accent)
         // Explicit modes force the presentation's chrome to match their
         // palette; `.system` passes nil so the OS scheme flows through.
         // (Under an explicit mode `colorScheme` reflects the override, but
         // the palette resolution only consults it in `.system` mode.)
-        .preferredColorScheme(themePrefs.mode.preferredColorScheme)
+        .preferredColorScheme(themePrefs.mode.preferredColorScheme(for: themePrefs.skin))
         .environment(themePrefs)
         .environment(displayPrefs)
         .handlesHapiLinks()

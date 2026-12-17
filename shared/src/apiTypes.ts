@@ -1858,6 +1858,21 @@ export type UsageSummaryResponse = {
     updatedAt: number
 }
 
+export type SessionUsageResponse = {
+    sessionId: string
+    totals: {
+        inputTokens: number
+        outputTokens: number
+        cacheReadTokens: number
+        cacheCreationTokens: number
+        totalTokens: number
+        uncachedTokens: number
+        requests: number
+    }
+    byModel: UsageSummaryBucket[]
+    updatedAt: number
+}
+
 /** A stretch an agent was working: from `thinking` turning on to it turning
  *  off. `end` is null while the turn is still going. */
 export type AgentActivityTurn = {

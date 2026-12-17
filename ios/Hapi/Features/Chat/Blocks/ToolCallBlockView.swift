@@ -61,8 +61,17 @@ struct ToolCallBlockView: View {
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(theme.surface)
-        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .hapiCardChrome(
+            cornerRadius: 12,
+            accentBarColor: {
+                switch block.tool.state {
+                case .running: return theme.popYellow
+                case .completed: return theme.success
+                case .error: return theme.danger
+                case .pending: return theme.accentSecondary
+                }
+            }()
+        )
     }
 
     private func headerRow(_ presentation: ToolCardPresentation) -> some View {

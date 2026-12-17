@@ -15,10 +15,12 @@ extension APIClient {
     /// repeats locally and revalidates with `If-None-Match` transparently.
     public func generatedImage(
         sessionId: String,
-        imageId: String
+        imageId: String,
+        onProgress: (@Sendable (HTTPDownloadProgress) -> Void)? = nil
     ) async throws -> (data: Data, mimeType: String?) {
         let (data, response) = try await requestBytes(
-            "/api/sessions/\(encodePathComponent(sessionId))/generated-images/\(encodePathComponent(imageId))"
+            "/api/sessions/\(encodePathComponent(sessionId))/generated-images/\(encodePathComponent(imageId))",
+            onProgress: onProgress
         )
         return (data, response.value(forHTTPHeaderField: "Content-Type"))
     }

@@ -38,7 +38,9 @@ struct MessagePresentationHost: ViewModifier {
             .sheet(item: $selection, onDismiss: {
                 model.releaseSurface("message:\(owner)")
             }) { message in
-                MessageDetailView(text: message.text).id(message.id)
+                MessageDetailView(text: message.text)
+                    .id(message.id)
+                    .hapiSheetAppearance()
             }
             .onChange(of: model.toolInspection.invalidation) {
                 selection = nil
@@ -72,6 +74,7 @@ struct MessageDetailView: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
             .hapiReadingColumn()
             .id(pager.number)
+            .hapiScreenSkinBackground()
             .accessibilityIdentifier("message-detail-text")
             .navigationTitle("Full message")
             .navigationBarTitleDisplayMode(.inline)

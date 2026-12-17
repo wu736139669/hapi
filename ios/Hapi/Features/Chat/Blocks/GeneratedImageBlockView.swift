@@ -23,7 +23,11 @@ private struct GeneratedMediaCard: View {
     @State private var loadAttempt = 0
     @State private var imageOpen = false
     @State private var previewOpen = false
-    @State private var shareOpen = false
+    @State private var sharePayload: ActivitySharePayload?
+    @State private var isSavingMedia = false
+    @State private var isPreparingImageShare = false
+    @State private var mediaSaveOutcome: ImageSaveOutcome?
+    @State private var saveFeedbackTask: Task<Void, Never>?
     @Environment(\.scenePhase) private var scenePhase
 
     init(block: GeneratedImageBlock, loader: GeneratedMediaLoader?) {
@@ -52,6 +56,34 @@ private struct GeneratedMediaCard: View {
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel(content.block.fileName)
+                .contextMenu {
+                    Button {
+                        Task { await saveImage(image) }
+                    } label: {
+                        Label("Save to Photos", systemImage: "square.and.arrow.down")
+                    }
+                    Button {
+                        UIPasteboard.general.image = image
+                    } label: {
+                        Label("Copy", systemImage: "doc.on.doc")
+                    }
+                    Button {
+                        Task { await shareImage(image) }
+                    } label: {
+                        Label("Share", systemImage: "square.and.arrow.up")
+                    }
+                }
+
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: 16) { imageActions(image) }
+                    VStack(alignment: .leading, spacing: 10) { imageActions(image) }
+                }
+
+                if let mediaSaveOutcome, mediaSaveOutcome.isError {
+                    Text(mediaSaveOutcome.messageKey)
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                }
             } else if let file = content.file {
                 loadedFile(file)
             } else if content.loadFailed {
@@ -60,8 +92,7 @@ private struct GeneratedMediaCard: View {
                     .foregroundStyle(.secondary)
                 Button("Retry", systemImage: "arrow.clockwise") { loadAttempt += 1 }
             } else if loader != nil && (content.kind == .image || content.isLoading) {
-                ProgressView()
-                    .frame(maxWidth: .infinity, minHeight: 120)
+                loadingProgressView
             } else if content.kind != .image {
                 loadButton
                     .disabled(loader == nil)
@@ -73,13 +104,20 @@ private struct GeneratedMediaCard: View {
             guard let loader, content.kind == .image || loadAttempt > 0 else { return }
             await content.load(using: loader)
         }
-        .onDisappear { content.pause() }
+        .onDisappear {
+            content.pause()
+            saveFeedbackTask?.cancel()
+        }
         .onChange(of: scenePhase) { _, phase in
             if phase != .active { content.pause() }
         }
         .fullScreenCover(isPresented: $imageOpen) {
             if let image = content.image {
-                ZoomableImageViewer(image: image, title: content.block.fileName)
+                ZoomableImageViewer(
+                    image: image,
+                    title: content.block.fileName,
+                    loadOriginal: originalImageLoader
+                )
             }
         }
         .sheet(isPresented: $previewOpen) {
@@ -96,9 +134,108 @@ private struct GeneratedMediaCard: View {
                 }
             }
         }
-        .sheet(isPresented: $shareOpen) {
-            if let file = content.file { GeneratedMediaShareSheet(file: file) }
+        .sheet(item: $sharePayload) { payload in
+            ActivityShareSheet(payload: payload)
         }
+    }
+
+    private var originalImageLoader: (@Sendable () async -> ImageExportSource?)? {
+        guard let loader else { return nil }
+        let imageId = content.block.imageId
+        let fileName = content.block.fileName
+        let mimeType = content.block.mimeType
+        return {
+            if let file = try? await loader.file(for: imageId, fileName: fileName, mimeType: mimeType) {
+                return .file(file)
+            }
+            return nil
+        }
+    }
+
+    @ViewBuilder
+    private var loadingProgressView: some View {
+        VStack(spacing: 8) {
+            if let fraction = content.downloadProgress?.fraction {
+                ProgressView(value: fraction)
+                    .progressViewStyle(.linear)
+            } else {
+                ProgressView()
+            }
+
+            if let summary = GeneratedMediaProgressFormatter.summary(for: content.downloadProgress) {
+                Text(verbatim: summary)
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(.secondary)
+            } else {
+                Text("Loading…")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .frame(maxWidth: .infinity, minHeight: 96)
+        .padding(.horizontal, 8)
+    }
+
+    @ViewBuilder
+    private func imageActions(_ image: UIImage) -> some View {
+        Button {
+            Task { await saveImage(image) }
+        } label: {
+            Label(
+                mediaSaveOutcome == .saved ? "Saved to Photos" : "Save to Photos",
+                systemImage: mediaSaveOutcome == .saved ? "checkmark" : "square.and.arrow.down"
+            )
+        }
+        .font(.footnote)
+        .disabled(isSavingMedia)
+
+        Button {
+            Task { await shareImage(image) }
+        } label: {
+            Label("Share", systemImage: "square.and.arrow.up")
+        }
+        .font(.footnote)
+        .disabled(isPreparingImageShare)
+    }
+
+    private func saveImage(_ image: UIImage) async {
+        guard !isSavingMedia else { return }
+        isSavingMedia = true
+        defer { isSavingMedia = false }
+        let source = await originalImageLoader?() ?? .image(image)
+        let outcome = await PhotoLibraryImageSaver.save(source: source, fallbackImage: image)
+        recordSaveOutcome(outcome)
+    }
+
+    private func saveVideo(_ file: GeneratedMediaFile) async {
+        guard !isSavingMedia else { return }
+        isSavingMedia = true
+        defer { isSavingMedia = false }
+        let outcome = await PhotoLibraryImageSaver.saveVideo(file: file)
+        recordSaveOutcome(outcome)
+    }
+
+    private func recordSaveOutcome(_ outcome: ImageSaveOutcome) {
+        mediaSaveOutcome = outcome
+        if outcome == .saved {
+            HapiHaptics.success()
+        } else if outcome.isError {
+            HapiHaptics.warning()
+        }
+        saveFeedbackTask?.cancel()
+        saveFeedbackTask = Task {
+            try? await Task.sleep(for: outcome.isError ? .seconds(4) : .seconds(2))
+            guard !Task.isCancelled else { return }
+            mediaSaveOutcome = nil
+        }
+    }
+
+    private func shareImage(_ image: UIImage) async {
+        guard !isPreparingImageShare else { return }
+        isPreparingImageShare = true
+        defer { isPreparingImageShare = false }
+        let source = await originalImageLoader?() ?? .image(image)
+        sharePayload = PhotoLibraryImageSaver.sharePayload(source: source, fallbackImage: image)
     }
 
     @ViewBuilder
@@ -134,14 +271,39 @@ private struct GeneratedMediaCard: View {
             HStack(spacing: 16) { fileActions(file) }
             VStack(alignment: .leading, spacing: 12) { fileActions(file) }
         }
+        if content.kind == .video, let mediaSaveOutcome, mediaSaveOutcome.isError {
+            Text(mediaSaveOutcome.videoMessageKey)
+                .font(.caption)
+                .foregroundStyle(.orange)
+        }
     }
 
     @ViewBuilder
     private func fileActions(_ file: GeneratedMediaFile) -> some View {
-        if content.kind == .file, Self.canPreview(file.url) {
-            Button("Preview", systemImage: "doc.text.magnifyingglass") { previewOpen = true }
+        if content.kind == .video {
+            Button {
+                Task { await saveVideo(file) }
+            } label: {
+                Label(
+                    mediaSaveOutcome == .saved ? "Saved to Photos" : "Save to Photos",
+                    systemImage: mediaSaveOutcome == .saved ? "checkmark" : "square.and.arrow.down"
+                )
+            }
+            .font(.footnote)
+            .disabled(isSavingMedia)
+
+            Button {
+                sharePayload = .file(file)
+            } label: {
+                Label("Share", systemImage: "square.and.arrow.up")
+            }
+            .font(.footnote)
+        } else {
+            if content.kind == .file, Self.canPreview(file.url) {
+                Button("Preview", systemImage: "doc.text.magnifyingglass") { previewOpen = true }
+            }
+            Button("Save or share", systemImage: "square.and.arrow.up") { sharePayload = .file(file) }
         }
-        Button("Save or share", systemImage: "square.and.arrow.up") { shareOpen = true }
     }
 
     private static func canPreview(_ url: URL) -> Bool {
@@ -153,21 +315,6 @@ private struct GeneratedMediaCard: View {
         QLPreviewController.canPreview(url as NSURL)
         #endif
     }
-}
-
-private struct GeneratedMediaShareSheet: UIViewControllerRepresentable {
-    let file: GeneratedMediaFile
-
-    func makeUIViewController(context: Context) -> UIActivityViewController {
-        let controller = UIActivityViewController(activityItems: [file.url], applicationActivities: nil)
-        // Supply an anchor when UIKit presents the activity UI as an iPad popover.
-        controller.popoverPresentationController?.sourceView = controller.view
-        // The activity controller may outlive the transcript row/cache entry.
-        controller.completionWithItemsHandler = { [file] _, _, _, _ in _ = file }
-        return controller
-    }
-
-    func updateUIViewController(_ controller: UIActivityViewController, context: Context) {}
 }
 
 private struct GeneratedMediaPreview: UIViewControllerRepresentable {

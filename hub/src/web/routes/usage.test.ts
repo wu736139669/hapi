@@ -119,4 +119,82 @@ describe('GET /api/usage/summary', () => {
             store.close()
         }
     })
+
+    it('includes bySession when includeSessions=1 and serves per-session totals', async () => {
+        const store = new Store(':memory:')
+        try {
+            const sessionA = store.sessions.getOrCreateSession('tag-a', 'meta-a', 'state-a', 'default')
+            const sessionB = store.sessions.getOrCreateSession('tag-b', 'meta-b', 'state-b', 'default')
+            const tenantSession = store.sessions.getOrCreateSession('tag-t', 'meta-t', 'state-t', 'tenant')
+
+            store.messages.addMessage(sessionA.id, {
+                role: 'agent',
+                content: {
+                    type: 'output',
+                    data: {
+                        type: 'assistant',
+                        message: {
+                            id: 'msg-a1',
+                            model: 'claude-sonnet-4-5',
+                            usage: {
+                                input_tokens: 1000,
+                                output_tokens: 250,
+                                cache_read_input_tokens: 400,
+                                cache_creation_input_tokens: 100
+                            }
+                        }
+                    }
+                }
+            })
+            store.messages.addMessage(sessionB.id, {
+                role: 'agent',
+                content: {
+                    type: 'output',
+                    data: {
+                        type: 'assistant',
+                        message: {
+                            id: 'msg-b1',
+                            model: 'gpt-5',
+                            usage: {
+                                input_tokens: 500,
+                                output_tokens: 100
+                            }
+                        }
+                    }
+                }
+            })
+
+            const summaryRes = await createApp(store, 'default').request('/api/usage/summary?range=all&includeSessions=1')
+            expect(summaryRes.status).toBe(200)
+            const summary = await summaryRes.json() as { bySession?: Array<{ key: string; totalTokens: number }> }
+            expect(summary.bySession?.map((row) => row.key)).toEqual([sessionA.id, sessionB.id])
+            expect(summary.bySession?.[0]?.totalTokens).toBe(1750)
+
+            const sessionRes = await createApp(store, 'default').request(`/api/usage/sessions/${sessionA.id}`)
+            expect(sessionRes.status).toBe(200)
+            expect(sessionRes.headers.get('cache-control')).toBe('no-store')
+            const sessionBody = await sessionRes.json() as {
+                sessionId: string
+                totals: { inputTokens: number; outputTokens: number; cacheReadTokens: number; cacheCreationTokens: number; totalTokens: number; requests: number }
+                byModel: Array<{ key: string; totalTokens: number }>
+            }
+            expect(sessionBody.sessionId).toBe(sessionA.id)
+            expect(sessionBody.totals.inputTokens).toBe(1500)
+            expect(sessionBody.totals.outputTokens).toBe(250)
+            expect(sessionBody.totals.cacheReadTokens).toBe(400)
+            expect(sessionBody.totals.cacheCreationTokens).toBe(100)
+            expect(sessionBody.totals.totalTokens).toBe(1750)
+            expect(sessionBody.totals.requests).toBe(1)
+            expect(sessionBody.byModel).toHaveLength(1)
+            expect(sessionBody.byModel[0]?.key).toBe('claude-sonnet-4-5')
+
+            // Cross-namespace access is rejected
+            const forbiddenRes = await createApp(store, 'tenant').request(`/api/usage/sessions/${sessionA.id}`)
+            expect(forbiddenRes.status).toBe(404)
+            const ownTenantRes = await createApp(store, 'tenant').request(`/api/usage/sessions/${tenantSession.id}`)
+            expect(ownTenantRes.status).toBe(200)
+        } finally {
+            store.close()
+        }
+    })
 })

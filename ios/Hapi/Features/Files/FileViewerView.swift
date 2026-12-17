@@ -17,6 +17,9 @@ import UIKit
 /// chip instead of scrolling/highlighting (same trade-off as Android B-M4c).
 struct FileViewerView: View {
     @State private var model: FileViewerModel
+    @State private var zoomedImage: UIImage?
+    @State private var sharePayload: ActivitySharePayload?
+    @State private var saveErrorOutcome: ImageSaveOutcome?
 
     init(session: HubSession, route: FileViewerRoute) {
         _model = State(initialValue: FileViewerModel(
@@ -69,6 +72,7 @@ struct FileViewerView: View {
                 }
             }
         }
+        .hapiScreenSkinBackground()
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ToolbarItem(placement: .principal) {
@@ -90,12 +94,65 @@ struct FileViewerView: View {
         .onAppear {
             model.start()
         }
+        .fullScreenCover(isPresented: Binding(
+            get: { zoomedImage != nil },
+            set: { if !$0 { zoomedImage = nil } }
+        )) {
+            if let zoomedImage {
+                let rawData: Data? = {
+                    if case .image(let data, _) = model.content { return data }
+                    return nil
+                }()
+                let fileName = model.fileName
+                let loadOriginal: (@Sendable () async -> ImageExportSource?)? = rawData.map { data in
+                    { @Sendable in .data(data, fileName: fileName, mimeType: nil) }
+                }
+                ZoomableImageViewer(
+                    image: zoomedImage,
+                    title: fileName,
+                    loadOriginal: loadOriginal
+                )
+            }
+        }
+        .sheet(item: $sharePayload) { payload in
+            ActivityShareSheet(payload: payload)
+        }
+        .alert(
+            saveErrorOutcome?.messageKey ?? "Couldn't save image.",
+            isPresented: Binding(
+                get: { saveErrorOutcome != nil },
+                set: { if !$0 { saveErrorOutcome = nil } }
+            )
+        ) {
+            Button("Close", role: .cancel) {}
+        }
     }
 
     // MARK: - Chrome
 
     private var actionsMenu: some View {
         Menu {
+            if case .image(let data, _) = model.content, let image = UIImage(data: data) {
+                Button {
+                    Task {
+                        let outcome = await PhotoLibraryImageSaver.save(
+                            source: .data(data, fileName: model.fileName, mimeType: nil),
+                            fallbackImage: image
+                        )
+                        if outcome.isError { saveErrorOutcome = outcome }
+                    }
+                } label: {
+                    Label("Save to Photos", systemImage: "square.and.arrow.down")
+                }
+                Button {
+                    sharePayload = PhotoLibraryImageSaver.sharePayload(
+                        source: .data(data, fileName: model.fileName, mimeType: nil),
+                        fallbackImage: image
+                    )
+                } label: {
+                    Label("Share", systemImage: "square.and.arrow.up")
+                }
+            }
             Button {
                 UIPasteboard.general.string = model.path
             } label: {
@@ -224,11 +281,42 @@ struct FileViewerView: View {
             HintBlock(text: String(localized: "Binary file — no preview available"))
         case .image(let data, _):
             if let image = UIImage(data: data) {
-                Image(uiImage: image)
-                    .resizable()
-                    .scaledToFit()
-                    .frame(maxWidth: .infinity)
-                    .accessibilityLabel(model.fileName)
+                Button {
+                    zoomedImage = image
+                } label: {
+                    Image(uiImage: image)
+                        .resizable()
+                        .scaledToFit()
+                        .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(model.fileName)
+                .contextMenu {
+                    Button {
+                        Task {
+                            let outcome = await PhotoLibraryImageSaver.save(
+                                source: .data(data, fileName: model.fileName, mimeType: nil),
+                                fallbackImage: image
+                            )
+                            if outcome.isError { saveErrorOutcome = outcome }
+                        }
+                    } label: {
+                        Label("Save to Photos", systemImage: "square.and.arrow.down")
+                    }
+                    Button {
+                        UIPasteboard.general.image = image
+                    } label: {
+                        Label("Copy", systemImage: "doc.on.doc")
+                    }
+                    Button {
+                        sharePayload = PhotoLibraryImageSaver.sharePayload(
+                            source: .data(data, fileName: model.fileName, mimeType: nil),
+                            fallbackImage: image
+                        )
+                    } label: {
+                        Label("Share", systemImage: "square.and.arrow.up")
+                    }
+                }
             } else {
                 // SVG and other formats UIImage can't decode.
                 HintBlock(text: String(localized: "Preview not available for this image format"))

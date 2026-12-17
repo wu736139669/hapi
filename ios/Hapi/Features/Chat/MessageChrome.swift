@@ -151,6 +151,7 @@ struct ChatMessageActionRow: View {
             if let copyText, !copyText.isEmpty {
                 Button {
                     UIPasteboard.general.string = copyText
+                    HapiHaptics.light()
                     copied = true
                     Task {
                         try? await Task.sleep(for: .seconds(1.5))

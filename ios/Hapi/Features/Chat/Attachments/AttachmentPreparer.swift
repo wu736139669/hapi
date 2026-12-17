@@ -42,6 +42,54 @@ enum AttachmentPreparer {
         await prepareBytes(filename: filename, mimeType: mimeType, original: data)
     }
 
+    /// Routes a prepared attachment into the composer's active destination
+    /// (chat tray or scratchlist draft) and reports policy/read failures.
+    @MainActor
+    static func ingest(
+        _ result: PrepareResult,
+        into interactor: ChatInteractor,
+        onPreparingChange: (Bool) -> Void = { _ in }
+    ) async {
+        switch result {
+        case .ready(let prepared):
+            if interactor.composerDestination == .scratchlist, let store = interactor.scratchlist {
+                onPreparingChange(true)
+                defer { onPreparingChange(false) }
+                let limits = await store.limits(sessionId: interactor.sessionId)
+                let existing = interactor.attachments.scratchlistBudget
+                let outcome = await Task.detached(priority: .userInitiated) {
+                    ScratchlistAttachmentImport.prepare(
+                        data: prepared.bytes,
+                        filename: prepared.filename,
+                        mimeType: prepared.mimeType,
+                        existing: existing,
+                        limits: limits
+                    )
+                }.value
+                switch outcome {
+                case .ready(let attachment):
+                    interactor.attachments.add(
+                        PreparedAttachment(
+                            filename: attachment.filename,
+                            mimeType: attachment.mimeType,
+                            bytes: attachment.data,
+                            previewBytes: prepared.previewBytes
+                        ),
+                        toScratchlist: true
+                    )
+                case .rejected(let message):
+                    interactor.reportScratchlistError(message)
+                }
+            } else {
+                interactor.attachments.add(prepared)
+            }
+        case .tooLarge(let filename, _):
+            interactor.postNotice(String(format: String(localized: "%@ is over the 50 MB upload limit"), filename))
+        case .unreadable(let filename):
+            interactor.postNotice(String(format: String(localized: "Couldn't read %@"), filename))
+        }
+    }
+
     /// One `fileImporter` or video pick. The URL is security-scoped; videos
     /// transcode directly from disk via `AVAssetExportSession` without loading
     /// hundreds of MB of raw footage into RAM.
@@ -92,6 +140,13 @@ enum AttachmentPreparer {
         let mime = type?.preferredMIMEType ?? "image/jpeg"
         let ext = type?.preferredFilenameExtension ?? "jpg"
         return ("photo-\(timestamp()).\(ext)", mime)
+    }
+
+    /// Filename + MIME for a quick-attached recent screenshot.
+    static func screenshotFilename(for type: UTType?) -> (filename: String, mimeType: String) {
+        let mime = type?.preferredMIMEType ?? "image/png"
+        let ext = type?.preferredFilenameExtension ?? "png"
+        return ("screenshot-\(timestamp()).\(ext)", mime)
     }
 
     /// Filename for a fresh camera capture (always JPEG-encoded by us).

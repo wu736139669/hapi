@@ -63,6 +63,7 @@ private struct ToolPresentationHost: ViewModifier {
                     model.toolInspection.dismiss(owner: owner)
                 }
                 .environment(\.dynamicTypeSize, dynamicTypeSize)
+                .hapiSheetAppearance()
             }
             .navigationDestination(item: $processRoute) { route in
                 ToolProcessView(model: model, session: session, initialBlock: route.block)
@@ -200,6 +201,7 @@ private struct ToolInspectorDetail: View {
                 }
                 // Only explicit selection changes reset the scroll position.
                 .id(block.id)
+                .hapiScreenSkinBackground()
                 .navigationTitle("Tool details")
                 .navigationBarTitleDisplayMode(.inline)
                 .toolbar {

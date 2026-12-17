@@ -187,22 +187,32 @@ struct QueuedRowView: View {
 /// Matches the composer card (`ComposerCardSurface`): Liquid Glass on
 /// iOS 26, otherwise the elevated surface with a hairline edge.
 private struct QueuedCardSurface: ViewModifier {
+    @Environment(\.hapiTheme) private var theme
+
     func body(content: Content) -> some View {
         let shape = RoundedRectangle(cornerRadius: 16, style: .continuous)
-        let fill = Color(uiColor: UIColor { traits in
-            traits.userInterfaceStyle == .dark ? UIColor(white: 0.12, alpha: 1) : .white
-        })
-        if #available(iOS 26.0, *) {
+        if theme.hasCustomSkin {
             content
-                .background(shape.fill(fill.opacity(0.7)))
+                .background(shape.fill(theme.surface.opacity(theme.isDark ? 0.92 : 0.96)))
                 .clipShape(shape)
-                .glassEffect(.regular, in: shape)
+                .overlay(shape.strokeBorder(theme.cardBorder, lineWidth: 1))
+                .shadow(color: theme.glowColor, radius: 8, y: 2)
         } else {
-            content
-                .background(shape.fill(fill))
-                .clipShape(shape)
-                .overlay(shape.strokeBorder(Color(uiColor: .separator), lineWidth: 0.5))
-                .shadow(color: .black.opacity(0.08), radius: 8, y: 2)
+            let fill = Color(uiColor: UIColor { traits in
+                traits.userInterfaceStyle == .dark ? UIColor(white: 0.12, alpha: 1) : .white
+            })
+            if #available(iOS 26.0, *) {
+                content
+                    .background(shape.fill(fill.opacity(0.7)))
+                    .clipShape(shape)
+                    .glassEffect(.regular, in: shape)
+            } else {
+                content
+                    .background(shape.fill(fill))
+                    .clipShape(shape)
+                    .overlay(shape.strokeBorder(Color(uiColor: .separator), lineWidth: 0.5))
+                    .shadow(color: .black.opacity(0.08), radius: 8, y: 2)
+            }
         }
     }
 }

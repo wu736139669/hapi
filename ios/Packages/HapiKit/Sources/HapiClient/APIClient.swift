@@ -161,9 +161,10 @@ public final class APIClient: Sendable {
     /// `ETag`/`immutable` headers make repeats free.
     public func requestBytes(
         _ path: String,
-        query: [URLQueryItem] = []
+        query: [URLQueryItem] = [],
+        onProgress: (@Sendable (HTTPDownloadProgress) -> Void)? = nil
     ) async throws -> (data: Data, response: HTTPURLResponse) {
-        try await send(.get, path: path, query: query)
+        try await send(.get, path: path, query: query, onProgress: onProgress)
     }
 
     // MARK: - Core
@@ -177,7 +178,8 @@ public final class APIClient: Sendable {
         query: [URLQueryItem] = [],
         bodyData: Data? = nil,
         contentType: String? = "application/json",
-        authenticated: Bool = true
+        authenticated: Bool = true,
+        onProgress: (@Sendable (HTTPDownloadProgress) -> Void)? = nil
     ) async throws -> (Data, HTTPURLResponse) {
         let url = try HubRequestURL.make(baseURL: baseURL, path: path, query: query)
         var request = URLRequest(url: url)
@@ -190,21 +192,21 @@ public final class APIClient: Sendable {
         }
 
         guard authenticated else {
-            let (data, response) = try await performer.perform(request)
+            let (data, response) = try await performer.perform(request, onProgress: onProgress)
             try Self.validate(status: response.statusCode, data: data)
             return (data, response)
         }
 
         let token = try await authManager.validToken()
         request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
-        var (data, response) = try await performer.perform(request)
+        var (data, response) = try await performer.perform(request, onProgress: onProgress)
 
         if response.statusCode == 401 {
             // Routine JWT expiry: silently re-exchange the stored access
             // token and retry exactly once.
             let refreshed = try await authManager.refreshAfterUnauthorized(failedToken: token)
             request.setValue("Bearer \(refreshed)", forHTTPHeaderField: "Authorization")
-            (data, response) = try await performer.perform(request)
+            (data, response) = try await performer.perform(request, onProgress: onProgress)
             if response.statusCode == 401 {
                 // A fresh JWT was refused — the credentials are dead.
                 await authManager.markAuthenticationFailed()

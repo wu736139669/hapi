@@ -51,37 +51,71 @@ final class GeneratedMediaFile: Sendable {
 @MainActor
 final class GeneratedMediaLoader {
     typealias Fetch = @Sendable (String) async throws -> (data: Data, mimeType: String?)
-    private let fetch: Fetch
+    typealias ProgressFetch = @Sendable (String, @escaping @Sendable (HTTPDownloadProgress) -> Void) async throws -> (data: Data, mimeType: String?)
+    private let fetch: ProgressFetch
     private let images = NSCache<NSString, UIImage>()
     private let files = NSCache<NSString, GeneratedMediaFile>()
     private var imageTasks: [String: Task<UIImage, Error>] = [:]
     private var fileTasks: [String: Task<GeneratedMediaFile, Error>] = [:]
+    private var imageProgressListeners: [String: [UUID: @MainActor (HTTPDownloadProgress) -> Void]] = [:]
+    private var fileProgressListeners: [String: [UUID: @MainActor (HTTPDownloadProgress) -> Void]] = [:]
+    private var latestImageProgress: [String: HTTPDownloadProgress] = [:]
+    private var latestFileProgress: [String: HTTPDownloadProgress] = [:]
 
     convenience init(api: APIClient, sessionId: String) {
-        self.init { imageId in
-            try await api.generatedImage(sessionId: sessionId, imageId: imageId)
-        }
+        self.init(fetchWithProgress: { imageId, onProgress in
+            try await api.generatedImage(sessionId: sessionId, imageId: imageId, onProgress: onProgress)
+        })
     }
 
     /// Max decoded pixel dimension for cached generated images (crisp at 3x on
     /// inline 360 pt cards and zoomable viewer while avoiding 4K/12MP RAM spikes).
     private static let maxDecodedImageDimension = 1600
 
-    init(fetch: @escaping Fetch) {
-        self.fetch = fetch
+    convenience init(fetch: @escaping Fetch) {
+        self.init(fetchWithProgress: { imageId, _ in
+            try await fetch(imageId)
+        })
+    }
+
+    init(fetchWithProgress: @escaping ProgressFetch) {
+        self.fetch = fetchWithProgress
         images.countLimit = 24
         images.totalCostLimit = 48 * 1024 * 1024
         files.countLimit = 8
         files.totalCostLimit = 100 * 1024 * 1024
     }
 
-    func image(for imageId: String) async throws -> UIImage {
+    func image(
+        for imageId: String,
+        onProgress: (@MainActor (HTTPDownloadProgress) -> Void)? = nil
+    ) async throws -> UIImage {
         if let cached = images.object(forKey: imageId as NSString) { return cached }
+        let listenerId = onProgress.map { listener -> UUID in
+            let id = UUID()
+            imageProgressListeners[imageId, default: [:]][id] = listener
+            if let latest = latestImageProgress[imageId] {
+                listener(latest)
+            }
+            return id
+        }
+        defer {
+            if let listenerId {
+                imageProgressListeners[imageId]?[listenerId] = nil
+                if imageProgressListeners[imageId]?.isEmpty == true {
+                    imageProgressListeners[imageId] = nil
+                }
+            }
+        }
         if let task = imageTasks[imageId] { return try await task.value }
         let fetch = fetch
         let maxDimension = Self.maxDecodedImageDimension
-        let task = Task {
-            let payload = try await fetch(imageId)
+        let task = Task { [weak self] in
+            let payload = try await fetch(imageId) { progress in
+                Task { @MainActor [weak self] in
+                    self?.publishImageProgress(progress, for: imageId)
+                }
+            }
             return try await Task.detached(priority: .utility) {
                 let decoded: UIImage?
                 if let cgImage = AttachmentPreparer.decodeDownsampled(payload.data, maxDimension: maxDimension) {
@@ -97,7 +131,10 @@ final class GeneratedMediaLoader {
             }.value
         }
         imageTasks[imageId] = task
-        defer { imageTasks[imageId] = nil }
+        defer {
+            imageTasks[imageId] = nil
+            latestImageProgress[imageId] = nil
+        }
         let image = try await task.value
         let cost = image.cgImage.map { $0.bytesPerRow * $0.height }
             ?? Int(image.size.width * image.size.height * image.scale * image.scale * 4)
@@ -105,21 +142,65 @@ final class GeneratedMediaLoader {
         return image
     }
 
-    func file(for imageId: String, fileName: String, mimeType: String?) async throws -> GeneratedMediaFile {
+    func file(
+        for imageId: String,
+        fileName: String,
+        mimeType: String?,
+        onProgress: (@MainActor (HTTPDownloadProgress) -> Void)? = nil
+    ) async throws -> GeneratedMediaFile {
         if let cached = files.object(forKey: imageId as NSString) { return cached }
+        let listenerId = onProgress.map { listener -> UUID in
+            let id = UUID()
+            fileProgressListeners[imageId, default: [:]][id] = listener
+            if let latest = latestFileProgress[imageId] {
+                listener(latest)
+            }
+            return id
+        }
+        defer {
+            if let listenerId {
+                fileProgressListeners[imageId]?[listenerId] = nil
+                if fileProgressListeners[imageId]?.isEmpty == true {
+                    fileProgressListeners[imageId] = nil
+                }
+            }
+        }
         if let task = fileTasks[imageId] { return try await task.value }
         let fetch = fetch
-        let task = Task {
-            let payload = try await fetch(imageId)
+        let task = Task { [weak self] in
+            let payload = try await fetch(imageId) { progress in
+                Task { @MainActor [weak self] in
+                    self?.publishFileProgress(progress, for: imageId)
+                }
+            }
             return try await Task.detached(priority: .utility) {
                 try GeneratedMediaFile(data: payload.data, fileName: fileName,
                                        mimeType: mimeType ?? payload.mimeType)
             }.value
         }
         fileTasks[imageId] = task
-        defer { fileTasks[imageId] = nil }
+        defer {
+            fileTasks[imageId] = nil
+            latestFileProgress[imageId] = nil
+        }
         let file = try await task.value
         files.setObject(file, forKey: imageId as NSString, cost: file.byteCount)
         return file
+    }
+
+    private func publishImageProgress(_ progress: HTTPDownloadProgress, for imageId: String) {
+        latestImageProgress[imageId] = progress
+        guard let listeners = imageProgressListeners[imageId]?.values else { return }
+        for listener in listeners {
+            listener(progress)
+        }
+    }
+
+    private func publishFileProgress(_ progress: HTTPDownloadProgress, for imageId: String) {
+        latestFileProgress[imageId] = progress
+        guard let listeners = fileProgressListeners[imageId]?.values else { return }
+        for listener in listeners {
+            listener(progress)
+        }
     }
 }

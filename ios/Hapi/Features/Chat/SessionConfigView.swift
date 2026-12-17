@@ -48,6 +48,7 @@ struct SessionConfigButton<Content: View>: View {
                 }
             }
             .presentationCompactAdaptation(.sheet)
+            .hapiSheetAppearance()
         }
     }
 
@@ -88,10 +89,12 @@ struct SessionConfigView: View {
     var body: some View {
         NavigationStack {
             settingsForm
+                .hapiScreenSkinBackground()
                 .navigationTitle("Session Settings")
                 .navigationBarTitleDisplayMode(.inline)
                 .toolbar { doneButton }
         }
+        .hapiSheetAppearance()
         .safeAreaInset(edge: .bottom, spacing: 0) { feedback }
         .presentationDetents(
             dynamicTypeSize.isAccessibilitySize ? [.large] : [.medium, .large],

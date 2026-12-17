@@ -1,6 +1,7 @@
 import Charts
 import HapiClient
 import HapiProtocol
+import HapiUI
 import SwiftUI
 
 /// Storage-dashboard state: initial load + explicit refresh (web parity).
@@ -59,6 +60,7 @@ final class StorageModel {
 /// total in the center, legend rows with byte formatting + percents, the
 /// total and path rows, and an explicit refresh.
 struct StorageView: View {
+    @Environment(\.hapiTheme) private var theme
     @State private var model: StorageModel
 
     init(api: APIClient) {
@@ -97,7 +99,8 @@ struct StorageView: View {
             }
             .padding(16)
         }
-        .background(Color(.systemGroupedBackground))
+        .background(theme.hasCustomSkin ? Color.clear : Color(.systemGroupedBackground))
+        .hapiScreenSkinBackground()
         .navigationTitle("Storage")
         .navigationBarTitleDisplayMode(.inline)
         .task {

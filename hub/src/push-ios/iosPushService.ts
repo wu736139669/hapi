@@ -87,7 +87,9 @@ export class IosPushService {
     }
 
     async sendToNamespace(namespace: string, payload: IosPushNotificationPayload): Promise<IosPushSendResult> {
-        const devices = this.store.fcm.getDevicesByNamespace(namespace, ['ios'])
+        const devices = this.store.fcm
+            .getDevicesByNamespace(namespace, ['ios'])
+            .filter((device) => !device.mutedSessionIds?.includes(payload.sessionId))
         if (devices.length === 0) {
             return { sent: 0, failed: 0, invalidTokens: [] }
         }

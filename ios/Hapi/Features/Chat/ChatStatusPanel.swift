@@ -296,7 +296,7 @@ struct ChatStatusPanelView: View {
                 .frame(maxHeight: 280)
             }
         }
-        .background(theme.surface, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .hapiCardChrome(cornerRadius: 12, showBar: false)
         .padding(.horizontal, 12)
         .alert("Edit goal", isPresented: $editingGoal) {
             TextField("Objective", text: $goalDraft)

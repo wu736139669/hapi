@@ -464,13 +464,22 @@ struct InlineBuilder: MarkupVisitor {
 /// and underline. Bold/italic/strikethrough render natively from
 /// `InlinePresentationIntent`.
 func hapiStyledText(_ source: AttributedString, theme: HapiTheme, typography: HapiTypography) -> AttributedString {
+    let strongColor: Color = if theme.surfaceStyle == .eyeCare {
+        theme.textPrimary
+    } else {
+        theme.isDark ? Color.white : Color(hapiHex: 0x0B1020)
+    }
     var output = AttributedString()
     for run in source.runs {
         var piece = AttributedString(source[run.range])
-        if let intent = run.inlinePresentationIntent, intent.contains(.code) {
-            piece[AttributeScopes.SwiftUIAttributes.FontAttribute.self] = typography.inlineCodeFont
-            piece[AttributeScopes.SwiftUIAttributes.ForegroundColorAttribute.self] = theme.inlineCodeForeground
-            piece[AttributeScopes.SwiftUIAttributes.BackgroundColorAttribute.self] = theme.inlineCodeBackground
+        if let intent = run.inlinePresentationIntent {
+            if intent.contains(.code) {
+                piece[AttributeScopes.SwiftUIAttributes.FontAttribute.self] = typography.inlineCodeFont
+                piece[AttributeScopes.SwiftUIAttributes.ForegroundColorAttribute.self] = theme.inlineCodeForeground
+                piece[AttributeScopes.SwiftUIAttributes.BackgroundColorAttribute.self] = theme.inlineCodeBackground
+            } else if theme.hasCustomSkin && intent.contains(.stronglyEmphasized) && run.link == nil {
+                piece[AttributeScopes.SwiftUIAttributes.ForegroundColorAttribute.self] = strongColor
+            }
         }
         if run.link != nil {
             piece[AttributeScopes.SwiftUIAttributes.ForegroundColorAttribute.self] = theme.link
@@ -541,16 +550,37 @@ struct MarkdownBlockView: View {
         case .paragraph(let text):
             SwiftUI.Text(hapiStyledText(text, theme: theme, typography: typography))
                 .font(typography.bodyFont)
-                .lineSpacing(typography.bodyLineSpacing)
+                .lineSpacing(typography.bodyLineSpacing + (theme.hasCustomSkin ? 1.2 : 0))
                 .fixedSize(horizontal: false, vertical: true)
                 .foregroundStyle(theme.textPrimary)
                 .textSelection(.enabled)
         case .heading(let level, let text):
-            SwiftUI.Text(hapiStyledText(text, theme: theme, typography: typography))
-                .font(typography.headingFont(level))
-                .fixedSize(horizontal: false, vertical: true)
-                .foregroundStyle(theme.textPrimary)
-                .textSelection(.enabled)
+            if theme.hasCustomSkin {
+                let headingColor: Color = if theme.surfaceStyle == .eyeCare {
+                    level <= 2 ? theme.textPrimary : theme.accent
+                } else {
+                    level <= 2 ? (theme.isDark ? Color.white : Color(hapiHex: 0x0F172A)) : theme.accent
+                }
+                HStack(alignment: .firstTextBaseline, spacing: 7) {
+                    if level <= 2 {
+                        RoundedRectangle(cornerRadius: 1.5)
+                            .fill(theme.accent)
+                            .frame(width: 3, height: level == 1 ? 16 : 14)
+                            .offset(y: 1)
+                    }
+                    SwiftUI.Text(hapiStyledText(text, theme: theme, typography: typography))
+                        .font(typography.headingFont(level))
+                        .fixedSize(horizontal: false, vertical: true)
+                        .foregroundStyle(headingColor)
+                        .textSelection(.enabled)
+                }
+            } else {
+                SwiftUI.Text(hapiStyledText(text, theme: theme, typography: typography))
+                    .font(typography.headingFont(level))
+                    .fixedSize(horizontal: false, vertical: true)
+                    .foregroundStyle(theme.textPrimary)
+                    .textSelection(.enabled)
+            }
         case .codeBlock(let language, let code):
             CodeBlockView(language: language, code: code)
         case .blockquote(let children):
@@ -561,9 +591,10 @@ struct MarkdownBlockView: View {
                 MarkdownBlockListView(blocks: children)
             }
             .fixedSize(horizontal: false, vertical: true)
-            .padding(10)
-            .background(theme.quoteBackground)
-            .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(11)
+            .background(theme.quoteBackground.opacity(theme.hasCustomSkin ? (theme.isDark ? 0.78 : 0.86) : 1.0))
+            .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
         case .list(let model):
             MarkdownListView(model: model)
         case .table(let model):
@@ -605,11 +636,13 @@ struct MarkdownListView: View {
         } else if model.isOrdered {
             SwiftUI.Text("\(model.startIndex + index).")
                 .font(typography.bodyFont.monospacedDigit())
-                .foregroundStyle(theme.textHint)
+                .fontWeight(theme.hasCustomSkin ? .semibold : .regular)
+                .foregroundStyle(theme.hasCustomSkin ? theme.accent : theme.textHint)
         } else {
             SwiftUI.Text("•")
                 .font(typography.bodyFont)
-                .foregroundStyle(theme.textHint)
+                .fontWeight(theme.hasCustomSkin ? .bold : .regular)
+                .foregroundStyle(theme.hasCustomSkin ? theme.accent : theme.textHint)
         }
     }
 }
@@ -620,6 +653,11 @@ struct MarkdownTableView: View {
     @Environment(\.hapiTypography) private var typography
 
     var body: some View {
+        let tableBg = theme.hasCustomSkin
+            ? theme.surface.opacity(theme.isDark ? 0.80 : 0.88)
+            : theme.surface
+        let zebraBg = theme.background.opacity(theme.isDark ? 0.25 : 0.42)
+
         ScrollView(.horizontal, showsIndicators: false) {
             Grid(alignment: .topLeading, horizontalSpacing: 0, verticalSpacing: 0) {
                 GridRow {
@@ -629,29 +667,34 @@ struct MarkdownTableView: View {
                             .font(typography.bodyFont)
                             .foregroundStyle(theme.textPrimary)
                             .textSelection(.enabled)
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 6)
+                            .padding(.horizontal, 11)
+                            .padding(.vertical, 7)
                             .gridColumnAlignment(columnAlignment(index))
-                            .background(theme.tableHeaderBackground)
                     }
                 }
-                ForEach(Array(model.rows.enumerated()), id: \.offset) { _, row in
-                    Divider()
+                .background(theme.tableHeaderBackground)
+
+                ForEach(Array(model.rows.enumerated()), id: \.offset) { rowIndex, row in
+                    Rectangle()
+                        .fill(theme.divider.opacity(0.75))
+                        .frame(height: 0.6)
+                        .gridCellUnsizedAxes(.horizontal)
                     GridRow {
                         ForEach(Array(row.enumerated()), id: \.offset) { index, cell in
                             SwiftUI.Text(hapiStyledText(cell, theme: theme, typography: typography))
                                 .font(typography.bodyFont)
                                 .foregroundStyle(theme.textPrimary)
                                 .textSelection(.enabled)
-                                .padding(.horizontal, 10)
-                                .padding(.vertical, 6)
+                                .padding(.horizontal, 11)
+                                .padding(.vertical, 7)
                                 .gridColumnAlignment(columnAlignment(index))
                         }
                     }
+                    .background(rowIndex.isMultiple(of: 2) ? Color.clear : zebraBg)
                 }
             }
         }
-        .background(theme.surface)
+        .background(tableBg)
         .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
     }
 

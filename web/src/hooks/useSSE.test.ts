@@ -513,4 +513,93 @@ describe('useSSE user-activity ordering', () => {
         expect(data?.sessions[0]?.lastUserMessageAt).toBe(9_000)
         unmount()
     })
+
+    it('keeps invalidated session detail invalidated across subsequent keep-alive and partial patches', async () => {
+        const { queryClient, unmount } = renderUseSSE()
+        const sessionKey = queryKeys.session('session-1')
+        const baseSession: Session = {
+            id: 'session-1',
+            namespace: 'default',
+            seq: 1,
+            createdAt: 1_000,
+            updatedAt: 5_000,
+            active: true,
+            activeAt: 5_000,
+            metadata: null,
+            metadataVersion: 1,
+            agentState: { requests: {} },
+            agentStateVersion: 5,
+            thinking: true,
+            thinkingAt: 5_000,
+            todos: [],
+            todosUpdatedAt: 0,
+            model: null,
+            effort: null,
+            modelReasoningEffort: null,
+            serviceTier: null,
+        }
+        queryClient.setQueryData(sessionKey, { session: baseSession })
+        await queryClient.invalidateQueries({ queryKey: ['session'] })
+        const invalidatedAt = queryClient.getQueryState(sessionKey)?.dataUpdatedAt
+        expect(queryClient.getQueryState(sessionKey)?.isInvalidated).toBe(true)
+
+        // Both a render-irrelevant keep-alive and a render-relevant partial patch
+        // must preserve isInvalidated so remounting fetches the full session.
+        act(() => {
+            FakeEventSource.instances[0]?.simulateMessage({
+                type: 'session-updated',
+                sessionId: 'session-1',
+                data: { active: true, thinking: true, activeAt: 15_000 }
+            })
+            FakeEventSource.instances[0]?.simulateMessage({
+                type: 'session-updated',
+                sessionId: 'session-1',
+                data: { active: true, thinking: false, activeAt: 120_000, updatedAt: 120_000 }
+            })
+        })
+
+        expect(queryClient.getQueryState(sessionKey)?.isInvalidated).toBe(true)
+        expect(queryClient.getQueryState(sessionKey)?.dataUpdatedAt).toBe(invalidatedAt)
+        unmount()
+    })
+
+    it('does not bump dataUpdatedAt on render-irrelevant keep-alive patches', () => {
+        const { queryClient, unmount } = renderUseSSE()
+        const sessionKey = queryKeys.session('session-1')
+        const baseSession: Session = {
+            id: 'session-1',
+            namespace: 'default',
+            seq: 1,
+            createdAt: 1_000,
+            updatedAt: 5_000,
+            active: true,
+            activeAt: 5_000,
+            metadata: null,
+            metadataVersion: 1,
+            agentState: { requests: {} },
+            agentStateVersion: 5,
+            thinking: true,
+            thinkingAt: 5_000,
+            todos: [],
+            todosUpdatedAt: 0,
+            model: null,
+            effort: null,
+            modelReasoningEffort: null,
+            serviceTier: null,
+        }
+        queryClient.setQueryData(sessionKey, { session: baseSession }, { updatedAt: 1_000 })
+        queryClient.setQueryData(queryKeys.sessions, { sessions: [makeSummary({ id: 'session-1', active: true, thinking: true, activeAt: 5_000, updatedAt: 5_000 })] }, { updatedAt: 1_000 })
+
+        act(() => {
+            FakeEventSource.instances[0]?.simulateMessage({
+                type: 'session-updated',
+                sessionId: 'session-1',
+                data: { active: true, thinking: true, activeAt: 15_000 }
+            })
+        })
+
+        expect(queryClient.getQueryState(sessionKey)?.dataUpdatedAt).toBe(1_000)
+        expect(queryClient.getQueryState(queryKeys.sessions)?.dataUpdatedAt).toBe(1_000)
+        unmount()
+    })
 })

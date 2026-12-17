@@ -8,6 +8,7 @@ import SwiftUI
 /// existing session config sheet; this is a readout, not a second settings UI.
 struct ChatComposerStatusBar: View {
     let model: ChatModel
+    var onOpenSessionInfo: (() -> Void)? = nil
 
     @Environment(\.hapiTheme) private var theme
     @Environment(\.hapiTypography) private var typography
@@ -67,14 +68,20 @@ struct ChatComposerStatusBar: View {
                         .frame(width: 6, height: 6)
                     Text(status.label)
                         .foregroundStyle(status.color)
+                        .fontWeight(theme.hasCustomSkin ? .medium : .regular)
                 }
                 .lineLimit(1)
+                .modifier(StatusBarPillModifier(accentBorder: status.color.opacity(0.35)))
             }
 
             Spacer(minLength: 8)
 
             if let usage = model.latestUsage {
-                ContextUsagePill(usage: usage, window: usage.contextWindow)
+                ContextUsagePill(
+                    usage: usage,
+                    window: usage.contextWindow,
+                    onOpenSessionInfo: onOpenSessionInfo
+                )
             }
             AgentQuotaPill(model: model)
             if model.conciseMode {
@@ -115,6 +122,7 @@ struct ChatComposerStatusBar: View {
                     }
                 }
                 .lineLimit(1)
+                .modifier(StatusBarPillModifier(accentBorder: nil))
             }
         }
         .font(typography.captionFont)
@@ -195,10 +203,26 @@ struct ChatComposerStatusBar: View {
             Text(label)
                 .lineLimit(1)
         }
-        .padding(.horizontal, 6)
+        .padding(.horizontal, 7)
         .padding(.vertical, 3)
-        .background(theme.surface, in: Capsule())
+        .background(theme.surface.opacity(theme.hasCustomSkin ? 0.85 : 1.0), in: Capsule())
         .foregroundStyle(tint ?? theme.textSecondary)
+    }
+}
+
+private struct StatusBarPillModifier: ViewModifier {
+    @Environment(\.hapiTheme) private var theme
+    let accentBorder: Color?
+
+    func body(content: Content) -> some View {
+        if theme.hasCustomSkin {
+            content
+                .padding(.horizontal, 8)
+                .padding(.vertical, 3)
+                .background(theme.surface.opacity(theme.isDark ? 0.72 : 0.82), in: Capsule())
+        } else {
+            content
+        }
     }
 }
 
@@ -210,6 +234,7 @@ private struct ContextUsagePill: View {
     /// Nil when the agent did not report a context window. The meter then
     /// shows used tokens without pretending to know a percentage.
     let window: Double?
+    var onOpenSessionInfo: (() -> Void)? = nil
 
     @Environment(\.hapiTheme) private var theme
 
@@ -254,6 +279,12 @@ private struct ContextUsagePill: View {
             }
             if usage.cacheRead > 0 {
                 Text("Cache read \(tokenText(usage.cacheRead))")
+            }
+            if let onOpenSessionInfo {
+                Divider()
+                Button("Session token usage…", systemImage: "chart.bar") {
+                    onOpenSessionInfo()
+                }
             }
         } label: {
             HStack(spacing: 3) {

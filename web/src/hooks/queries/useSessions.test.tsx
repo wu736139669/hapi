@@ -40,3 +40,39 @@ it('does not let a delayed REST snapshot undo newer user input from SSE', async 
     expect(data.sessions.map(s => s.id)).toEqual(['a', 'b'])
     expect(data.sessions[0]!.lastUserMessageAt).toBe(300)
 })
+
+it('invalidates cached session detail when the list summary reports a newer agentStateVersion', async () => {
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+    const detailKey = queryKeys.session('s1')
+    client.setQueryData(detailKey, {
+        session: {
+            id: 's1',
+            namespace: 'default',
+            seq: 1,
+            createdAt: 1,
+            updatedAt: 100,
+            active: true,
+            activeAt: 100,
+            metadata: null,
+            metadataVersion: 1,
+            agentState: { requests: {} },
+            agentStateVersion: 5,
+            thinking: true,
+            thinkingAt: 100,
+            todos: [],
+            todosUpdatedAt: 0,
+            model: null,
+            effort: null,
+            modelReasoningEffort: null,
+            serviceTier: null,
+        }
+    })
+    const summary: SessionSummary = { ...row('s1', 200), agentStateVersion: 6, pendingRequestsCount: 1 }
+    const api = { getSessions: vi.fn(async () => ({ sessions: [summary] })) } as unknown as ApiClient
+    const wrapper = ({ children }: { children: ReactNode }) => createElement(QueryClientProvider, { client }, children)
+    const { result } = renderHook(() => useSessions(api, { enabled: false }), { wrapper })
+    await act(async () => {
+        await result.current.refetch()
+    })
+    expect(client.getQueryState(detailKey)?.isInvalidated).toBe(true)
+})

@@ -26,6 +26,10 @@
 	<string>HAPI uses the camera to scan your hub's pairing QR code and to capture photos you attach to messages.</string>
 	<key>NSMicrophoneUsageDescription</key>
 	<string>HAPI uses the microphone to record voice dictation that is transcribed into your message.</string>
+	<key>NSPhotoLibraryUsageDescription</key>
+	<string>HAPI checks your recent photos and screenshots when you return to a chat so you can attach them with one tap.</string>
+	<key>NSPhotoLibraryAddUsageDescription</key>
+	<string>HAPI saves images and media from your sessions to your photo library when you choose to save them.</string>
 	<key>CFBundleURLTypes</key>
 	<array>
 		<dict>

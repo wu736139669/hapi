@@ -38,6 +38,7 @@ struct NewSessionView: View {
                 optionsSection
                 createSection
             }
+            .hapiScreenSkinBackground()
             .navigationTitle("New Session")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -64,6 +65,7 @@ struct NewSessionView: View {
                 onSelect: model.selectBrowsedDirectory
             )
             .macSheetSizing()
+            .hapiSheetAppearance()
         }
         .sheet(isPresented: $modelPickerPresented) {
             ModelPickerSheet(
@@ -74,6 +76,7 @@ struct NewSessionView: View {
                 modelPickerPresented = false
             }
             .macSheetSizing()
+            .hapiSheetAppearance()
         }
         .onDisappear {
             model.stopDirectoryWork()

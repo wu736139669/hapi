@@ -97,6 +97,7 @@ public struct UsageSummaryResponse: Codable, Equatable, Sendable {
     public var daily: [UsageSummaryBucket]
     public var byAgent: [UsageSummaryBucket]
     public var byModel: [UsageSummaryBucket]
+    public var bySession: [UsageSummaryBucket]?
     public var updatedAt: Int
 
     public init(
@@ -105,6 +106,7 @@ public struct UsageSummaryResponse: Codable, Equatable, Sendable {
         daily: [UsageSummaryBucket],
         byAgent: [UsageSummaryBucket],
         byModel: [UsageSummaryBucket],
+        bySession: [UsageSummaryBucket]? = nil,
         updatedAt: Int
     ) {
         self.range = range
@@ -112,6 +114,95 @@ public struct UsageSummaryResponse: Codable, Equatable, Sendable {
         self.daily = daily
         self.byAgent = byAgent
         self.byModel = byModel
+        self.bySession = bySession
+        self.updatedAt = updatedAt
+    }
+}
+
+/// Cumulative token totals for a single session (`GET /api/usage/sessions/:id`).
+public struct SessionUsageTotals: Codable, Equatable, Sendable {
+    public var inputTokens: Int
+    public var outputTokens: Int
+    public var cacheReadTokens: Int
+    public var cacheCreationTokens: Int
+    public var totalTokens: Int
+    public var uncachedTokens: Int
+    public var requests: Int
+
+    public init(
+        inputTokens: Int,
+        outputTokens: Int,
+        cacheReadTokens: Int,
+        cacheCreationTokens: Int,
+        totalTokens: Int,
+        uncachedTokens: Int,
+        requests: Int
+    ) {
+        self.inputTokens = inputTokens
+        self.outputTokens = outputTokens
+        self.cacheReadTokens = cacheReadTokens
+        self.cacheCreationTokens = cacheCreationTokens
+        self.totalTokens = totalTokens
+        self.uncachedTokens = uncachedTokens
+        self.requests = requests
+    }
+}
+
+/// Body of `GET /api/usage/sessions/:sessionId`.
+public struct SessionUsageResponse: Codable, Equatable, Sendable {
+    public var sessionId: String
+    public var totals: SessionUsageTotals
+    public var byModel: [UsageSummaryBucket]
+    public var updatedAt: Int
+
+    public init(
+        sessionId: String,
+        totals: SessionUsageTotals,
+        byModel: [UsageSummaryBucket],
+        updatedAt: Int
+    ) {
+        self.sessionId = sessionId
+        self.totals = totals
+        self.byModel = byModel
+        self.updatedAt = updatedAt
+    }
+}
+
+/// One machine entry inside `GET /api/usage/quotas`.
+public struct UsageMachineQuotasEntry: Codable, Equatable, Sendable, Identifiable {
+    public var machineId: String
+    public var machineName: String?
+    public var supported: Bool
+    public var accounts: [AgentQuotaAccount]
+    public var fetchedAt: Int?
+    public var error: String?
+
+    public var id: String { machineId }
+
+    public init(
+        machineId: String,
+        machineName: String? = nil,
+        supported: Bool,
+        accounts: [AgentQuotaAccount],
+        fetchedAt: Int? = nil,
+        error: String? = nil
+    ) {
+        self.machineId = machineId
+        self.machineName = machineName
+        self.supported = supported
+        self.accounts = accounts
+        self.fetchedAt = fetchedAt
+        self.error = error
+    }
+}
+
+/// Body of `GET /api/usage/quotas?refresh=1`.
+public struct UsageQuotasResponse: Codable, Equatable, Sendable {
+    public var machines: [UsageMachineQuotasEntry]
+    public var updatedAt: Int
+
+    public init(machines: [UsageMachineQuotasEntry], updatedAt: Int) {
+        self.machines = machines
         self.updatedAt = updatedAt
     }
 }

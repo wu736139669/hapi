@@ -110,4 +110,95 @@ struct UsageDecodingTests {
         #expect(storage.shmBytes == 32_768)
         #expect(storage.totalBytes == 89_157_632)
     }
+
+    @Test func decodesBySessionSessionUsageAndQuotas() throws {
+        let summary = try decode(UsageSummaryResponse.self, """
+        {
+          "range": { "from": 1755000000000, "to": 1755600000000 },
+          "totals": {
+            "inputTokens": 1200, "outputTokens": 300,
+            "cacheReadTokens": 600, "cacheCreationTokens": 0,
+            "totalTokens": 1500, "uncachedTokens": 600,
+            "requests": 2, "sessions": 1
+          },
+          "daily": [],
+          "byAgent": [],
+          "byModel": [],
+          "bySession": [
+            {
+              "key": "sess-1",
+              "inputTokens": 1200, "outputTokens": 300,
+              "cacheReadTokens": 600, "cacheCreationTokens": 0,
+              "totalTokens": 1500, "uncachedTokens": 600,
+              "requests": 2
+            }
+          ],
+          "updatedAt": 1755600000000
+        }
+        """)
+        #expect(summary.bySession?.count == 1)
+        #expect(summary.bySession?.first?.key == "sess-1")
+
+        let sessionUsage = try decode(SessionUsageResponse.self, """
+        {
+          "sessionId": "sess-1",
+          "totals": {
+            "inputTokens": 1200, "outputTokens": 300,
+            "cacheReadTokens": 600, "cacheCreationTokens": 100,
+            "totalTokens": 1500, "uncachedTokens": 600,
+            "requests": 2
+          },
+          "byModel": [
+            {
+              "key": "claude-opus-4-6",
+              "inputTokens": 1200, "outputTokens": 300,
+              "cacheReadTokens": 600, "cacheCreationTokens": 100,
+              "totalTokens": 1500, "uncachedTokens": 600,
+              "requests": 2
+            }
+          ],
+          "updatedAt": 1755600000000
+        }
+        """)
+        #expect(sessionUsage.sessionId == "sess-1")
+        #expect(sessionUsage.totals.totalTokens == 1500)
+        #expect(sessionUsage.byModel.first?.key == "claude-opus-4-6")
+
+        let quotas = try decode(UsageQuotasResponse.self, """
+        {
+          "machines": [
+            {
+              "machineId": "m-1",
+              "machineName": "Mac Studio",
+              "supported": true,
+              "fetchedAt": 1755600000000,
+              "accounts": [
+                {
+                  "agent": "claude",
+                  "available": true,
+                  "status": "ok",
+                  "accountLabel": "user@example.com",
+                  "planLabel": "Max",
+                  "buckets": [
+                    {
+                      "id": "5h",
+                      "label": "5h window",
+                      "window": "5h",
+                      "usedPercent": 20,
+                      "remainingPercent": 80,
+                      "resetsAt": 1755618000000
+                    }
+                  ],
+                  "updatedAt": 1755600000000
+                }
+              ]
+            }
+          ],
+          "updatedAt": 1755600000000
+        }
+        """)
+        #expect(quotas.machines.count == 1)
+        #expect(quotas.machines.first?.machineName == "Mac Studio")
+        #expect(quotas.machines.first?.accounts.first?.buckets.first?.remainingPercent == 80)
+    }
 }

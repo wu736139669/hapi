@@ -74,6 +74,7 @@ struct FilesView: View {
                 )
             }
         }
+        .hapiScreenSkinBackground()
         .navigationTitle("Files")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {

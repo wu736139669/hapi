@@ -42,6 +42,7 @@ struct SessionShareSheet: View {
                     createShare
                 }
             }
+            .hapiScreenSkinBackground()
             .navigationTitle("Share Session")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -108,7 +109,7 @@ struct SessionShareSheet: View {
                 Button {
                     copy(url.absoluteString, code: false)
                 } label: {
-                    Label(copiedLink ? "Copied" : "Copy link", systemImage: "doc.on.doc")
+                    Label(copiedLink ? "Copied" : "Copy link", systemImage: copiedLink ? "checkmark" : "doc.on.doc")
                 }
                 ShareLink(item: url) {
                     Label("Share…", systemImage: "square.and.arrow.up")
@@ -128,7 +129,7 @@ struct SessionShareSheet: View {
                 Button {
                     copy(code, code: true)
                 } label: {
-                    Label(copiedCode ? "Copied" : "Copy access code", systemImage: "doc.on.doc")
+                    Label(copiedCode ? "Copied" : "Copy access code", systemImage: copiedCode ? "checkmark" : "doc.on.doc")
                 }
             } else {
                 Text("The access code is only shown when a share is created or regenerated.")
@@ -159,6 +160,7 @@ struct SessionShareSheet: View {
 
     private func copy(_ value: String, code: Bool) {
         UIPasteboard.general.string = value
+        HapiHaptics.light()
         if code {
             copiedCode = true
         } else {

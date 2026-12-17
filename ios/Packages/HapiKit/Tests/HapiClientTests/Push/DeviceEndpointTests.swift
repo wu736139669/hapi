@@ -33,6 +33,24 @@ struct DeviceEndpointTests {
         )
     }
 
+    @Test func registerIncludesMutedSessionIdsWhenProvided() async throws {
+        let harness = try makeHarness(jwt: freshJWT())
+        await harness.performer.enqueue(json: "{\"ok\":true}")
+
+        try await harness.client.registerDevice(
+            token: "a1b2c3",
+            deviceId: "device-uuid-1",
+            pushKey: "KZFhIWo=",
+            mutedSessionIds: ["sess-1", "sess-2"]
+        )
+
+        let request = await harness.performer.requests.first
+        #expect(
+            bodyString(request)
+                == "{\"deviceId\":\"device-uuid-1\",\"mutedSessionIds\":[\"sess-1\",\"sess-2\"],\"platform\":\"ios\",\"pushKey\":\"KZFhIWo=\",\"token\":\"a1b2c3\"}"
+        )
+    }
+
     @Test func unregisterSendsDeleteWithTokenBody() async throws {
         let harness = try makeHarness(jwt: freshJWT())
         await harness.performer.enqueue(json: "{\"ok\":true}")

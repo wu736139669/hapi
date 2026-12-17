@@ -51,6 +51,8 @@ struct AttachmentPreviewView: View {
 
     @State private var phase: Phase
     @State private var imageOpen = false
+    @State private var sharePayload: ActivitySharePayload?
+    @State private var saveErrorOutcome: ImageSaveOutcome?
 
     init(attachment: AttachmentMetadata) {
         self.attachment = attachment
@@ -85,6 +87,30 @@ struct AttachmentPreviewView: View {
                     }
                     .buttonStyle(.plain)
                     .accessibilityLabel(Text(verbatim: attachment.filename))
+                    .contextMenu {
+                        Button {
+                            Task {
+                                let source = await originalSourceLoader?() ?? .image(image)
+                                let outcome = await PhotoLibraryImageSaver.save(source: source, fallbackImage: image)
+                                if outcome.isError { saveErrorOutcome = outcome }
+                            }
+                        } label: {
+                            Label("Save to Photos", systemImage: "square.and.arrow.down")
+                        }
+                        Button {
+                            UIPasteboard.general.image = image
+                        } label: {
+                            Label("Copy", systemImage: "doc.on.doc")
+                        }
+                        Button {
+                            Task {
+                                let source = await originalSourceLoader?() ?? .image(image)
+                                sharePayload = PhotoLibraryImageSaver.sharePayload(source: source, fallbackImage: image)
+                            }
+                        } label: {
+                            Label("Share", systemImage: "square.and.arrow.up")
+                        }
+                    }
                 case .loading:
                     // Sized placeholder while decoding keeps the bubble from
                     // jumping.
@@ -101,8 +127,36 @@ struct AttachmentPreviewView: View {
         }
         .fullScreenCover(isPresented: $imageOpen) {
             if case .ready(let image) = phase {
-                ZoomableImageViewer(image: image, title: attachment.filename)
+                ZoomableImageViewer(
+                    image: image,
+                    title: attachment.filename,
+                    loadOriginal: originalSourceLoader
+                )
             }
+        }
+        .sheet(item: $sharePayload) { payload in
+            ActivityShareSheet(payload: payload)
+        }
+        .alert(
+            saveErrorOutcome?.messageKey ?? "Couldn't save image.",
+            isPresented: Binding(
+                get: { saveErrorOutcome != nil },
+                set: { if !$0 { saveErrorOutcome = nil } }
+            )
+        ) {
+            Button("Close", role: .cancel) {}
+        }
+    }
+
+    private var originalSourceLoader: (@Sendable () async -> ImageExportSource?)? {
+        guard let previewUrl = attachment.previewUrl else { return nil }
+        let fileName = attachment.filename
+        let mimeType = attachment.mimeType
+        return {
+            await Task.detached(priority: .utility) {
+                guard let bytes = AttachmentPolicy.bytesFromDataUrl(previewUrl) else { return nil }
+                return ImageExportSource.data(bytes, fileName: fileName, mimeType: mimeType)
+            }.value
         }
     }
 
