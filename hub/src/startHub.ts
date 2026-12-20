@@ -6,6 +6,9 @@ import { LiveActivityNotifier } from './live-activity/liveActivityNotifier'
 import type { NotificationChannel } from './notifications/notificationTypes'
 import { HappyBot } from './telegram/bot'
 import { startWebServer } from './web/server'
+import { readAgentTitlePolicy } from './config/agentTitlePolicy'
+import { clearNameOnceTitleLocks } from './config/clearNameOnceTitleLocks'
+import { getOrCreateHubId } from './config/hubId'
 import { getOrCreateJwtSecret } from './config/jwtSecret'
 import { getOrCreateOwnerId } from './config/ownerId'
 import { createSocketServer } from './socket/server'
@@ -189,10 +192,16 @@ export async function startHub(options: StartHubOptions = {}): Promise<HubInstan
         console.log(`[Hub] Tunnel: disabled (${relayFlag.source})`)
     }
 
+    // name_once enforcement is process-wide; load it before any metadata writes
+    // (CLI reconnect uses Socket.IO + GET /cli/sessions/:id, which never hit hub-settings).
+    const agentTitlePolicy = await readAgentTitlePolicy(config.dataDir)
+    console.log(`[Hub] agentTitlePolicy: ${agentTitlePolicy}`)
+
     const store = new Store(config.dbPath)
     // Periodic offline usage reconciliation (OpenCode reports only the final
     // step of a turn through the live pipeline; see usageReconciliation.ts).
     usageReconciliation = startOpencodeUsageReconciliation(store)
+    const hubId = await getOrCreateHubId()
     const jwtSecret = await getOrCreateJwtSecret()
     const vapidKeys = await getOrCreateVapidKeys(config.dataDir)
     const vapidSubject = process.env.VAPID_SUBJECT ?? 'mailto:admin@hapi.run'
@@ -221,12 +230,41 @@ export async function startHub(options: StartHubOptions = {}): Promise<HubInstan
         onSessionActivity: (sessionId, updatedAt) => syncEngine?.recordSessionActivity(sessionId, updatedAt),
         onAgentProgress: (sessionId, at) => syncEngine?.recordAgentProgress(sessionId, at),
         onSweepImmediateQueued: (sessionId, now) => syncEngine?.sweepImmediateQueuedOnSessionEnd(sessionId, now),
-        onMessagesConsumed: (sessionId) => syncEngine?.clearQueuedThinkingGrace(sessionId)
+        onMessagesConsumed: (sessionId) => syncEngine?.clearQueuedThinkingGrace(sessionId),
+        onPromptDelivered: (sessionId, deliveredAt) =>
+            syncEngine?.clearSessionLastNotifyOnDelivery(sessionId, deliveredAt),
+        onMaintenanceTurn: (sessionId) => syncEngine?.markMaintenanceTurn(sessionId)
     })
 
     syncEngine = new SyncEngine(store, socketServer.io, socketServer.rpcRegistry, sseManager)
     // Accountable principal for A2A work-graph notify ingest (P3).
     syncEngine.setHubOwnerUserId(await getOrCreateOwnerId())
+    // #1717: hubs upgraded mid-flight would otherwise show no blocked chrome
+    // until every agent speaks again. Deferred off the startup path — it is a
+    // bounded catch-up scan, not something the first request should wait on.
+    setTimeout(() => {
+        syncEngine?.backfillRecentNotifySignals().catch((error) => {
+            console.error('[notify-backfill] failed', error)
+        })
+    }, 0)
+    // Reconcile leftover name_once padlocks after an interrupted allow_rename switch (#2831).
+    if (agentTitlePolicy === 'allow_rename') {
+        const cleared = await clearNameOnceTitleLocks(
+            syncEngine.getSessions(),
+            async (sessionId) => {
+                const live = syncEngine!.getSession(sessionId)?.metadata as {
+                    titleLocked?: boolean
+                    titleLockSource?: string
+                } | null | undefined
+                if (live?.titleLocked === true && live.titleLockSource === 'name_once') {
+                    await syncEngine!.renameSession(sessionId, undefined, false)
+                }
+            }
+        )
+        if (cleared > 0) {
+            console.log(`[Hub] Cleared ${cleared} stale name_once title lock(s)`)
+        }
+    }
 
     const androidPushConfig = resolveAndroidPushConfig(config)
 
@@ -285,6 +323,8 @@ export async function startHub(options: StartHubOptions = {}): Promise<HubInstan
                 undefined,
                 input.effort,
                 input.permissionMode,
+                undefined,
+                undefined,
                 undefined,
                 undefined,
                 undefined,
@@ -363,11 +403,11 @@ export async function startHub(options: StartHubOptions = {}): Promise<HubInstan
     if (androidPushConfig.mode === 'fcm') {
         const { fcm } = androidPushConfig
         const sender = new FcmService(fcm.projectId, fcm.serviceAccount, store)
-        notificationChannels.push(new FcmNotificationChannel(sender, sseManager, visibilityTracker, store))
+        notificationChannels.push(new FcmNotificationChannel(sender, sseManager, visibilityTracker, store, hubId))
         console.log(`[Hub] Android push: fcm (project: ${fcm.projectId})`)
     } else if (androidPushConfig.mode === 'relay') {
         const sender = new AndroidRelayService(new RelayClient(androidPushConfig.relayUrl, 'android'), store)
-        notificationChannels.push(new FcmNotificationChannel(sender, sseManager, visibilityTracker, store))
+        notificationChannels.push(new FcmNotificationChannel(sender, sseManager, visibilityTracker, store, hubId))
         console.log(`[Hub] Android push: relay (url: ${androidPushConfig.relayUrl})`)
     } else {
         console.log(`[Hub] Android push: off (${androidPushConfig.reason})`)
@@ -379,12 +419,12 @@ export async function startHub(options: StartHubOptions = {}): Promise<HubInstan
     const iosPushConfig = resolveIosPushConfig(config)
     if (iosPushConfig.mode === 'relay') {
         const iosPushService = new IosPushService(new RelayClient(iosPushConfig.relayUrl, 'ios'), store)
-        notificationChannels.push(new IosPushNotificationChannel(iosPushService, store))
+        notificationChannels.push(new IosPushNotificationChannel(iosPushService, store, hubId))
         console.log(`[Hub] iOS push: relay (${iosPushConfig.source}, url: ${iosPushConfig.relayUrl})`)
     } else if (iosPushConfig.mode === 'apns') {
         const apnsClient = new ApnsClient(iosPushConfig)
         const iosPushService = new IosPushService(apnsClient, store)
-        notificationChannels.push(new IosPushNotificationChannel(iosPushService, store))
+        notificationChannels.push(new IosPushNotificationChannel(iosPushService, store, hubId))
         liveActivityNotifier = new LiveActivityNotifier(syncEngine, store, apnsClient, { enabled: true })
         widgetRefreshNotifier = new WidgetRefreshNotifier(
             syncEngine,
@@ -460,7 +500,8 @@ export async function startHub(options: StartHubOptions = {}): Promise<HubInstan
         refreshUsage: async () => {
             await usageReconciliation?.refresh()
         },
-        getLiveActivityControl: () => liveActivityNotifier
+        getLiveActivityControl: () => liveActivityNotifier,
+        hubId
     })
 
     // Start the bot if configured
@@ -506,12 +547,13 @@ export async function startHub(options: StartHubOptions = {}): Promise<HubInstan
 
             console.log('[Web] Public: ' + tunnelUrl)
 
-            // Generate direct access link with hub and token
+            // Generate direct access link with hub and token in #fragment so
+            // credentials never travel in HTTP request logs or Referer headers.
             const params = new URLSearchParams({
                 hub: tunnelUrl,
                 token: config.cliApiToken
             })
-            const directAccessUrl = `${officialWebUrl}/?${params.toString()}`
+            const directAccessUrl = `${officialWebUrl}/#${params.toString()}`
 
             console.log('')
             console.log('Open in browser:')

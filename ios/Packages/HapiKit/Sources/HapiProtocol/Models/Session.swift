@@ -34,6 +34,7 @@ public struct Session: Codable, Equatable, Sendable {
     /// Running background tasks from Claude's snapshot; nil when the wire
     /// omitted the list (older hub or a count-only summary patch).
     public var backgroundTasks: [BackgroundTask]?
+    public var derivedToolWork: Bool?
     public var todos: [TodoItem]?
     /// Team-mode state, kept wire-verbatim (no v1 UI consumes its internals).
     public var teamState: JSONValue?
@@ -72,6 +73,7 @@ public struct Session: Codable, Equatable, Sendable {
         activeTurnStartedAt: Int? = nil,
         backgroundTaskCount: Int? = nil,
         backgroundTasks: [BackgroundTask]? = nil,
+        derivedToolWork: Bool? = nil,
         todos: [TodoItem]? = nil,
         teamState: JSONValue? = nil,
         todosUpdatedAt: Int? = nil,
@@ -106,6 +108,7 @@ public struct Session: Codable, Equatable, Sendable {
         self.activeTurnStartedAt = activeTurnStartedAt
         self.backgroundTaskCount = backgroundTaskCount
         self.backgroundTasks = backgroundTasks
+        self.derivedToolWork = derivedToolWork
         self.todos = todos
         self.teamState = teamState
         self.todosUpdatedAt = todosUpdatedAt
@@ -144,6 +147,7 @@ public struct Session: Codable, Equatable, Sendable {
         activeTurnStartedAt = try container.decodeIfPresent(Int.self, forKey: .activeTurnStartedAt)
         backgroundTaskCount = try container.decodeIfPresent(Int.self, forKey: .backgroundTaskCount)
         backgroundTasks = try container.decodeIfPresent([BackgroundTask].self, forKey: .backgroundTasks)
+        derivedToolWork = try container.decodeIfPresent(Bool.self, forKey: .derivedToolWork)
         todos = try container.decodeIfPresent([TodoItem].self, forKey: .todos)
         teamState = try container.decodeIfPresent(JSONValue.self, forKey: .teamState)
         todosUpdatedAt = try container.decodeIfPresent(Int.self, forKey: .todosUpdatedAt)

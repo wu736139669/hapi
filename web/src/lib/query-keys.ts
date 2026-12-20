@@ -1,6 +1,7 @@
 export const queryKeys = {
     sessions: ['sessions'] as const,
     sessionShares: ['session-shares'] as const,
+    scratchlistSessionIds: ['scratchlist-session-ids'] as const,
     session: (sessionId: string) => ['session', sessionId] as const,
     messages: (sessionId: string) => ['messages', sessionId] as const,
     sessionContentSearch: (sessionId: string, query: string) => ['session-content-search', sessionId, query] as const,

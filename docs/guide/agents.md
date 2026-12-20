@@ -98,6 +98,8 @@ hapi cursor --cursor-worktree feature-x    # Cursor-native worktree (named)
 hapi cursor --cursor-add-dir ../shared     # Extra workspace root (repeatable)
 ```
 
+Single-file ACP edits can display the before/after diff even when Cursor delivers it separately from the file path.
+
 ### Permission modes
 
 | Mode | Description |
@@ -110,6 +112,8 @@ hapi cursor --cursor-add-dir ../shared     # Extra workspace root (repeatable)
 | `yolo` | Bypass approval prompts |
 
 Set mode via `--plan` / `--mode` / `--permission-mode` / `--auto-review`, or change from the web UI during a session.
+
+Cursor ACP questions accept the options offered by the agent. Skip leaves the question unanswered; abort cancels it. To provide text outside the listed options, send it as an ordinary chat message (it queues while the question is pending), then choose **Skip** to unblock the turn. The agent receives the text as a follow-up message when the queue drains. Completed question cards retain the selected options.
 
 ### Cursor-native worktree & multi-root
 
@@ -125,6 +129,8 @@ These commands are isolated in the queue and forwarded to the agent (ACP prompt 
 
 `/compress` `/summarize` `/compact` `/model` `/multitask` `/best-of-n` `/worktree` `/apply-worktree` `/delete-worktree` `/add-dir` `/context` `/fork` `/auto-review`
 
+On ACP, the `/` menu also lists the commands the live Cursor session advertises. Any message shaped like a slash command (`/name` or `/name args`) is sent in its own turn, never batched with, steered into, or Bridge-replayed alongside other prompts.
+
 Interactive TUI-only commands (`/config`, `/mcp`, `/sandbox`, `/btw`, `/rewind`, …) are not supported remotely.
 
 ### Modes
@@ -132,6 +138,11 @@ Interactive TUI-only commands (`/config`, `/mcp`, `/sandbox`, `/btw`, `/rewind`,
 - **Local mode** - Run `hapi cursor` from terminal. Full interactive experience.
 - **Remote mode** - Spawn from web/phone when no terminal. New Cursor sessions use `agent acp` with HAPI permission approval, plan/question UI, and richer tool updates. Legacy sessions created before the ACP migration may still resume via the old `agent -p` stream-json path temporarily.
 
+Cursor plan proposals show as a plan card with one-shot Allow / Deny, and a pending plan or question marks the session as waiting for input. Incremental todo updates merge into the current list, cancelled tasks keep their status, and an empty update clears the list.
+
+### Model errors
+
+Cursor sometimes reports a transient model error inside a turn instead of failing it. HAPI detects these, shows a banner in the chat and an indicator in the session list, and sends a notification. **Bridge & retry** re-sends your last message as a one-shot recovery prompt; a new message from you always takes precedence. The hub owner can opt in to automatic retry (off by default).
 ### Limitations
 
 - **Multitask UI** - `/multitask` is slash-driven; HAPI does not yet provide an Agents Window-style fleet pane. Subagent `cursor/task` notifications show as CursorTask cards when the agent emits them.
@@ -263,32 +274,71 @@ reconciles usage from that ledger without duplicating it.
 
 - **Claude Code** (`hapi` / `hapi claude`) — the default and recommended flavor; local sessions wrap the native TUI, remote sessions drive the Claude Agent SDK. [Claude Code docs](https://docs.anthropic.com/en/docs/claude-code)
 - **Codex** (`hapi codex`) — OpenAI's Codex CLI; remote sessions talk to `codex app-server` over JSON-RPC, with a dedicated `plan` collaboration mode. [openai/codex](https://github.com/openai/codex)
+
+  The composer remembers and toggles **fast mode** (Codex's fast service tier) for remote sessions. Remote sessions also load the MCP servers configured in your Codex config alongside HAPI's own tools. To use a custom model catalog, set `HAPI_CODEX_MODEL_CATALOG_JSON` to an absolute path (or `~/…`); HAPI passes it to Codex as `model_catalog_json` unless you already pass that setting with `-c`.
 - **DeepSeek Harness** (`hapi dsh`) — connects to the DSH Web runtime for native session creation, resume, model and reasoning selection, permission approvals, queued-message steering, and history import. Start `dsh web --port 3080` first; set `HAPI_DSH_URL` when it is not listening on the default `http://127.0.0.1:3080`. DSH 0.2.x launch tokens are read from `HAPI_DSH_TOKEN` or `HAPI_DSH_TOKEN_FILE`. DSH sessions are remote-control only in HAPI because the Web runtime owns the native client.
-- **GitHub Copilot** (`hapi copilot`) — Copilot CLI over ACP (`copilot --acp --stdio`). [GitHub Copilot](https://github.com/features/copilot)
-- **Kimi** (`hapi kimi`) — Moonshot AI's Kimi CLI over ACP (`kimi acp`). [MoonshotAI/kimi-cli](https://github.com/MoonshotAI/kimi-cli)
-- **OpenCode** (`hapi opencode`) — the open-source OpenCode agent over ACP (`opencode acp`). [opencode.ai](https://opencode.ai)
-- **Antigravity** (`hapi agy`) — Google's Antigravity CLI (`agy`), driven through
-  `agy --input-format stream-json --output-format stream-json`. HAPI starts the
-  process on the first prompt and reuses it for subsequent turns with the same
-  model, effort, and permission settings. Each prompt is sent through stdin;
-  the next turn starts after HAPI finishes handling the current `result` and
-  chat output.
-  Changing settings restarts the process with `--conversation <uuid>`. Stop
-  terminates the process and its tools; the next send resumes the conversation.
-  A process failure also causes the next turn to start a fresh process, without
-  automatically replaying a prompt the agent already accepted.
+- **GitHub Copilot** (`hapi copilot`) — Copilot CLI over ACP (`copilot --acp --stdio`). Remote sessions can pick a reasoning effort in the composer when the active model offers one; HAPI applies it before the next turn through ACP `session/set_config_option`. [GitHub Copilot](https://github.com/features/copilot)
+- **Kimi** (`hapi kimi`) — Moonshot AI's Kimi CLI over ACP (`kimi acp`). Remote sessions can pick a thinking level in the composer when the active model offers one; HAPI applies it before the next turn through ACP `session/set_config_option`. [MoonshotAI/kimi-cli](https://github.com/MoonshotAI/kimi-cli)
+- **OpenCode** (`hapi opencode`) — the open-source OpenCode agent over ACP (`opencode acp`). Remote sessions support **Steer**; on OpenCode v2, steered messages are delivered at the next step boundary, and HAPI can fork and rewind the conversation through OpenCode's native history. Remote sessions on Windows with OpenCode v2 support `/compact` and show upstream retry status in the chat. Local OpenCode sessions can be imported into HAPI ([Import local sessions](./import-local-sessions.md)). [opencode.ai](https://opencode.ai)
+- **Antigravity** (`hapi agy`) — Google's Antigravity CLI (`agy`) over ACP
+  (`agy acp`, added in agy 1.5.0). HAPI checks `agy --version` when the
+  session starts; older agy releases, an agy whose version cannot be read,
+  and an `agy acp` that fails to start keep the previous persistent
+  stream-json integration (no approval prompts in
+  HAPI: tools without an allow-rule in agy's `settings.json` are auto-denied).
 
-  Requires an agy CLI with `--input-format stream-json` support. Native CLI
-  commands such as `/model` and `/usage` cannot run inside this stream; use
-  HAPI's model and effort controls to change settings. Remote-only — there is
-  no local terminal input path or PTY/TUI wrapper.
+  **Experimental:** HAPI makes agy usable, but Antigravity/agy itself has
+  protocol and runtime limitations that can affect reliability and usability.
+  These limitations are in agy, not HAPI; we do not recommend agy for routine
+  work when a more reliable agent is available.
 
-  Permission handling uses agy's `settings.json` allow/deny rules
-  (`request-review`) or `--dangerously-skip-permissions` (`always-proceed`),
-  without a hook-based approval bridge. Tools without an allow-rule are
-  auto-denied and shown as a chat hint. MCP servers are loaded natively from
-  `~/.gemini/config/mcp_config.json` or workspace `.agents/mcp_config.json`;
-  HAPI does not inject its own MCP server. [Google Antigravity](https://antigravity.google)
+  On ACP, one `agy acp` process serves the whole session. The agy conversation
+  id is the ACP session id, so a session continues the same conversation
+  through `session/resume` without replaying history, whichever integration
+  started it. If the agy process dies, the next message restarts it and
+  resumes the conversation; a prompt agy never started is restored to the
+  composer. Stop sends `session/cancel`, which also ends open tool calls; a
+  prompt stopped before agy answered anything also goes back to the composer.
+
+  On ACP, **Steer** a queued message to add it to the running turn instead of
+  waiting for the turn to end. HAPI sends it as another `session/prompt`; agy
+  finishes any tool call already running, then continues the same turn with
+  the new message. The turn's usage includes the steered part.
+
+  Permission modes map to agy's session modes. `request-review` is agy's
+  `default` mode, which asks only as agy's own `toolPermission` setting
+  (`~/.gemini/antigravity-cli/settings.json`) says; on ACP its approval
+  requests show in HAPI. With `toolPermission: always-proceed`, agy runs
+  commands and edits without asking, so HAPI shows no approval prompts; set
+  it to `request-review` in agy to approve each command and edit from HAPI.
+  HAPI cannot override this per session. `acceptEdits` is agy's
+  `accept-edits` mode, which also runs edits without asking, and `plan` is
+  agy's `plan` mode, which writes a plan instead of running commands or
+  edits. `always-proceed` approves every request automatically, including
+  one a PreToolUse hook marks `force_ask` (agy does not tell HAPI a request
+  came from a hook). On ACP, mode changes apply to the next message without
+  restarting agy. Conversation titles come from agy when available; otherwise
+  HAPI uses a cleaned first-prompt preview. On ACP each response's
+  details show the turn's token usage.
+
+  Remote-only — there is no local terminal input path or PTY/TUI wrapper. MCP
+  servers are loaded natively from `~/.gemini/config/mcp_config.json` or
+  workspace `.agents/mcp_config.json`, and over ACP HAPI attaches its own
+  narrowed MCP bridge exposing self-session tools (`change_title`, `session_job`,
+  `skill_lookup`). System prompt instructions (`_meta.antigravity.systemPrompt.append`),
+  inline image prompts (`promptCapabilities.image` with `@path` fallback), and
+  Antigravity manifest/plugin skill discovery are applied automatically when supported.
+  [Google Antigravity](https://antigravity.google)
+
+  On ACP, HAPI offers agy's own slash commands in the `/` menu, including
+  `/swarm`. `/swarm board` (optionally `/swarm board #channel`) shows the
+  swarm's members and board posts in the chat. Each response's details show
+  the round's turn count, and running background commands stay visible while
+  agy keeps working on them.
+
+  On ACP, agy's questions (`ask_question`) appear as the question card; the
+  choice goes back as agy's answer, and no permission mode answers a question
+  for you.
 
   In the web model picker, models with multiple effort variants appear once,
   with a separate effort selector showing the levels in the machine's catalog.

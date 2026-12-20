@@ -2,7 +2,7 @@ import Foundation
 
 /// One message hit from the hub's opt-in content search
 /// (`SessionContentMatch`, `shared/src/apiTypes.ts`).
-public struct SessionContentMatch: Codable, Equatable, Sendable {
+public struct SessionContentMatch: Codable, Equatable, Identifiable, Sendable {
     public var messageId: String
     /// `user` or `assistant`.
     public var role: String
@@ -12,6 +12,8 @@ public struct SessionContentMatch: Codable, Equatable, Sendable {
     public var snippet: String
     /// The indexed message exceeded the search index budget.
     public var truncated: Bool
+
+    public var id: String { messageId }
 
     public init(
         messageId: String,

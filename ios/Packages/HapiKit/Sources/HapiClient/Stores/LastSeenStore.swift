@@ -31,6 +31,9 @@ public final class LastSeenStore {
     /// Read-watermark observers (the widget snapshot) run after a committed
     /// local change. Ignored by Observation so it cannot form a cycle.
     @ObservationIgnored public var onChange: (@MainActor () -> Void)?
+    /// Monotonic counter bumped whenever `state` or `followedTails` changes,
+    /// allowing derived list models to memoize without O(n) equality checks.
+    public private(set) var revision = 0
     @ObservationIgnored private let directory: URL?
     @ObservationIgnored private var namespace: String?
     @ObservationIgnored private let writer = ReadStateWriter()
@@ -71,6 +74,7 @@ public final class LastSeenStore {
             syncToken = nil
             self.namespace = namespace
             state = Self.load(directory: directory, namespace: namespace)
+            revision += 1
         }
         self.sender = sender
         sync()
@@ -89,8 +93,14 @@ public final class LastSeenStore {
     /// A followed tail acknowledges output as it lays out. Until that lands,
     /// rows hide its ordinary dot rather than flash it per message.
     public func setFollowingTail(_ sessionId: String, _ following: Bool) {
-        let count = (followedTails[sessionId] ?? 0) + (following ? 1 : -1)
-        followedTails[sessionId] = count > 0 ? count : nil
+        let previous = followedTails[sessionId]
+        let count = (previous ?? 0) + (following ? 1 : -1)
+        let next = count > 0 ? count : nil
+        guard previous != next else { return }
+        followedTails[sessionId] = next
+        if (previous != nil) != (next != nil) {
+            revision += 1
+        }
     }
 
     /// Every successful mark is already persisted; this waits for in-flight writes.
@@ -110,6 +120,7 @@ public final class LastSeenStore {
             // write and hub sync can finish afterwards. The list should not
             // lag behind a read that already happened.
             self.state = next
+            self.revision += 1
             self.persistenceError = nil
             self.onChange?()
             do {

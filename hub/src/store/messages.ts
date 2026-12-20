@@ -5,7 +5,7 @@ import { randomUUID } from 'node:crypto'
 import { isDeepStrictEqual } from 'node:util'
 import { z } from 'zod'
 
-import { hasUnreadMessageContent, getLiveReasoningStreamId, getToolCallId, unwrapRoleWrappedRecordEnvelope } from '@hapi/protocol/messages'
+import { hasUnreadMessageContent, getLiveReasoningStreamId, getReasoningStreamId, getTextLiveStreamId, getTextStreamId, getToolCallId, unwrapRoleWrappedRecordEnvelope } from '@hapi/protocol/messages'
 import { AGENT_MESSAGE_PAYLOAD_TYPE } from '@hapi/protocol'
 
 import type { StoredMessage } from './types'
@@ -29,6 +29,9 @@ type DbMessageRow = {
     seq: number
     local_id: string | null
     invoked_at: number | null
+    swept_at?: number | null
+    received_at?: number | null
+    agent_delivered?: number | null
     scheduled_at: number | null
     delivery_state: string | null
 }
@@ -82,15 +85,25 @@ export function addImportedMessage(
         const canonicalContent = truncateOversizedMessageContent(content)
         prepareCached(db, `
             INSERT INTO messages (
-                id, session_id, content, created_at, seq, local_id, invoked_at, scheduled_at
+                id, session_id, content, created_at, received_at, seq, local_id, invoked_at, scheduled_at
             ) VALUES (
-                @id, @session_id, @content, @created_at, @seq, @local_id, @invoked_at, NULL
+                @id, @session_id, @content, @created_at, @received_at, @seq, @local_id, @invoked_at, NULL
             )
         `).run({
             id,
             session_id: sessionId,
             content: encodeMessageContent(canonicalContent),
             created_at: stampedAt,
+            // An IMPORTED row is stamped with the TRANSCRIPT's own time, not
+            // import time (#1717). Its `invoked_at` just below is historical
+            // too, so stamping arrival at `now` put the two halves of one row
+            // in different regimes: an imported footer then looked newer than
+            // the imported reply that answered it, and a rewind retaining that
+            // prefix reopened a blocker the transcript had already closed.
+            // Within one transcript everything shares a clock; against live
+            // rows both are real-world times and the historical gap dwarfs any
+            // skew between them.
+            received_at: stampedAt,
             seq: msgSeqRow.nextSeq,
             local_id: localId,
             invoked_at: stampedAt
@@ -123,6 +136,9 @@ function toStoredMessage(row: DbMessageRow): StoredMessage {
         seq: row.seq,
         localId: row.local_id,
         invokedAt: row.invoked_at ?? null,
+        sweptAt: row.swept_at ?? null,
+        receivedAt: row.received_at ?? null,
+        agentDelivered: row.agent_delivered ?? null,
         scheduledAt: row.scheduled_at ?? null,
         ...(row.delivery_state && row.delivery_state !== 'queued' ? { deliveryState: 'indeterminate' as const } : {}),
         ...(row.delivery_state === 'dispatching' ? { deliveryPending: true as const } : {})
@@ -132,7 +148,7 @@ function toStoredMessage(row: DbMessageRow): StoredMessage {
 export type CopyStoredMessageInput = Pick<
     StoredMessage,
     'content' | 'createdAt' | 'localId' | 'invokedAt' | 'scheduledAt' | 'deliveryState'
->
+> & Partial<Pick<StoredMessage, 'receivedAt' | 'agentDelivered'>>
 
 export function addMessage(
     db: Database,
@@ -140,7 +156,8 @@ export function addMessage(
     content: unknown,
     localId?: string,
     scheduledAt?: number | null,
-    createdAt?: number
+    createdAt?: number,
+    receivedAt?: number
 ): StoredMessage {
     const now = Date.now()
     // Client-provided origin timestamp (e.g. a Claude transcript entry's own
@@ -189,15 +206,20 @@ export function addMessage(
         const previousHead = getNewestMessagePosition(db, sessionId)
         prepareCached(db, `
             INSERT INTO messages (
-                id, session_id, content, created_at, seq, local_id, invoked_at, scheduled_at
+                id, session_id, content, created_at, received_at, seq, local_id, invoked_at, scheduled_at
             ) VALUES (
-                @id, @session_id, @content, @created_at, @seq, @local_id, @invoked_at, @scheduled_at
+                @id, @session_id, @content, @created_at, @received_at, @seq, @local_id, @invoked_at, @scheduled_at
             )
         `).run({
             id,
             session_id: sessionId,
             content: encoded,
             created_at: stampedAt,
+            // Hub arrival, not the runner's clock: the key the delivery
+            // boundary is measured against (#1717). Defaults to now because
+            // this runs when the hub receives the message — including for a
+            // replayed transcript, whose `created_at` is deliberately older.
+            received_at: receivedAt ?? Date.now(),
             seq: msgSeq,
             local_id: localId ?? null,
             invoked_at: invokedAt,
@@ -744,9 +766,11 @@ export function copyMessageToSession(
         const id = randomUUID()
         prepareCached(db, `
             INSERT INTO messages (
-                id, session_id, content, created_at, seq, local_id, invoked_at, scheduled_at, delivery_state
+                id, session_id, content, created_at, received_at, agent_delivered,
+                seq, local_id, invoked_at, scheduled_at, delivery_state
             ) VALUES (
-                @id, @session_id, @content, @created_at, @seq, @local_id, @invoked_at, @scheduled_at, @delivery_state
+                @id, @session_id, @content, @created_at, @received_at, @agent_delivered,
+                @seq, @local_id, @invoked_at, @scheduled_at, @delivery_state
             )
         `).run({
             id,
@@ -755,6 +779,14 @@ export function copyMessageToSession(
             // sessions, so no truncation here even for pre-codec oversized rows.
             content: encodeMessageContent(message.content),
             created_at: createdAt,
+            // Carried, not re-stamped (#1717). A copy moves existing history
+            // between sessions, so its hub arrival and its delivery
+            // disposition belong to the original event — re-stamping arrival
+            // at copy time made every copied row look like it reached the hub
+            // now, which put a copied footer after the copied reply that
+            // answered it. Falls back to `created_at` for pre-column history.
+            received_at: message.receivedAt ?? createdAt,
+            agent_delivered: message.agentDelivered ?? null,
             seq: nextSeq,
             local_id: localId ?? null,
             invoked_at: invokedAt ?? null,
@@ -783,6 +815,7 @@ export function copyMessageToSession(
         return toStoredMessage(row)
     })
 }
+
 /**
  * Batch-hydrate a fork child: one transaction, contiguous seq allocation,
  * single epoch bump. Avoids O(n) max-seq lookups and epoch writes.
@@ -798,9 +831,11 @@ export function copyMessagesToSession(
         let nextSeq = getMaxSeq(db, sessionId) + 1
         const insert = prepareCached(db, `
             INSERT INTO messages (
-                id, session_id, content, created_at, seq, local_id, invoked_at, scheduled_at, delivery_state
+                id, session_id, content, created_at, received_at, agent_delivered,
+                seq, local_id, invoked_at, scheduled_at, delivery_state
             ) VALUES (
-                @id, @session_id, @content, @created_at, @seq, @local_id, @invoked_at, @scheduled_at, @delivery_state
+                @id, @session_id, @content, @created_at, @received_at, @agent_delivered,
+                @seq, @local_id, @invoked_at, @scheduled_at, @delivery_state
             )
         `)
         const collisionCheck = prepareCached(db,
@@ -826,6 +861,13 @@ export function copyMessagesToSession(
                 session_id: sessionId,
                 content: encodeMessageContent(message.content),
                 created_at: createdAt,
+                // Carried, not re-stamped — same reasoning as the single-row
+                // copy above: a batch copy (fork hydration) also moves
+                // EXISTING history, so its hub arrival and delivery
+                // disposition belong to the original event, not to the
+                // moment it was copied (#1717 cold-review round 34).
+                received_at: message.receivedAt ?? createdAt,
+                agent_delivered: message.agentDelivered ?? null,
                 seq: nextSeq,
                 local_id: localId ?? null,
                 invoked_at: invokedAt ?? null,
@@ -874,6 +916,28 @@ export function getAllMessages(
     return rows.map(toStoredMessage)
 }
 
+/**
+ * Every message the agent was actually handed, oldest first (#1717).
+ *
+ * For "has anything answered this blocker?". A recency-bounded scan cannot
+ * answer that across a merge: `mergeSessionMessages` shifts the destination's
+ * seqs above every source row, so the newest-by-seq window can hold nothing but
+ * destination messages while the reply that answered the blocker sits below it.
+ * `invoked_at IS NOT NULL` is a necessary condition for a delivered reply, and
+ * delivered operator prompts are a small fraction of a transcript, so this is
+ * selective enough to take unbounded and exact rather than bounded and wrong.
+ */
+export function getInvokedMessages(
+    db: Database,
+    sessionId: string
+): StoredMessage[] {
+    const rows = prepareCached(db,
+        'SELECT * FROM messages WHERE session_id = ? AND invoked_at IS NOT NULL ORDER BY seq ASC'
+    ).all(sessionId) as DbMessageRow[]
+
+    return rows.map(toStoredMessage)
+}
+
 export function getMessagesAfterSeq(
     db: Database,
     sessionId: string,
@@ -882,6 +946,27 @@ export function getMessagesAfterSeq(
     const rows = prepareCached(db,
         'SELECT * FROM messages WHERE session_id = ? AND seq > ? ORDER BY seq ASC'
     ).all(sessionId, afterSeq) as DbMessageRow[]
+
+    return rows.map(toStoredMessage)
+}
+
+/**
+ * One bounded page of a transcript, oldest-of-the-page first (#1717).
+ *
+ * For a caller reading an entire long transcript who wants to yield the
+ * event loop between chunks rather than decode everything in one
+ * synchronous pass — see `getMessagesAfterSeq` for the unbounded
+ * equivalent used where exactness within one call is required instead.
+ */
+export function getMessagesPage(
+    db: Database,
+    sessionId: string,
+    afterSeq: number,
+    limit: number
+): StoredMessage[] {
+    const rows = prepareCached(db,
+        'SELECT * FROM messages WHERE session_id = ? AND seq > ? ORDER BY seq ASC LIMIT ?'
+    ).all(sessionId, afterSeq, limit) as DbMessageRow[]
 
     return rows.map(toStoredMessage)
 }
@@ -1038,6 +1123,88 @@ export function deleteLiveReasoningSnapshots(
         invalidateLiveTail(db, sessionId)
     }
     return Number(result.changes)
+}
+
+/** Drop the replaceable live snapshots of one text stream.
+ *
+ *  Mirrors the reasoning sweep: the CLI re-sends an open text segment as a
+ *  growing `live` snapshot under a stable id on every typing pause, and the
+ *  boundary flush re-sends the full text under the same id without the live
+ *  marker. Without this sweep every pause >1s left a stale prefix row in the
+ *  transcript forever. Plain text messages (no stream id) never match.
+ *
+ *  This is only called from inside addMessageSweepingLiveSnapshots's
+ *  transaction, so it takes the transactional path everywhere: invalidate the
+ *  live-tail cache (its indexed ids are about to be deleted) and scan the
+ *  same bounded lookback window the reasoning sweep uses. */
+export function deleteLiveTextSnapshots(
+    db: Database,
+    sessionId: string,
+    streamId: string,
+    keepMessageId?: string
+): number {
+    if (db.inTransaction) {
+        invalidateLiveTail(db, sessionId)
+    }
+    const rows = prepareCached(db, `
+        SELECT id, content FROM messages
+        WHERE session_id = ?
+        ORDER BY seq DESC
+        LIMIT ?
+    `).all(sessionId, REASONING_SNAPSHOT_LOOKBACK) as Array<Pick<DbMessageRow, 'id' | 'content'>>
+
+    const staleIds = rows
+        .filter((row) => row.id !== keepMessageId
+            && getTextLiveStreamId(decodeMessageContent(row.content)) === streamId)
+        .map((row) => row.id)
+    if (staleIds.length === 0) return 0
+
+    const placeholders = staleIds.map(() => '?').join(', ')
+    const result = prepareCached(db,
+        `DELETE FROM messages WHERE session_id = ? AND id IN (${placeholders})`
+    ).run(sessionId, ...staleIds)
+    return Number(result.changes)
+}
+
+export type AddMessageSweepResult = {
+    message: StoredMessage
+    /** Discriminates against UpsertToolCallResult at the call site. */
+    updated: false
+    /** Replaceable live snapshot rows retired by the same transaction. */
+    sweptSnapshots: number
+}
+
+/** Store a message and retire the live snapshots its streams supersede, in
+ *  one transaction (INSERT first, then DELETE).
+ *
+ *  The CLI streams reasoning and text as growing `live` snapshots under a
+ *  stable id; every stored stream message makes the earlier snapshots of
+ *  that same id dead weight, and the settled message that closes the stream
+ *  is never live so it always survives. Doing both statements in a single
+ *  transaction is strictly crash-safer than the previous two-commit sequence
+ *  (insert, then sweep): a crash now rolls back both, so the stream cannot
+ *  lose its newest row either. */
+export function addMessageSweepingLiveSnapshots(
+    db: Database,
+    sessionId: string,
+    content: unknown,
+    localId?: string,
+    scheduledAt?: number | null,
+    createdAt?: number
+): AddMessageSweepResult {
+    return db.transaction(() => {
+        const message = addMessage(db, sessionId, content, localId, scheduledAt, createdAt)
+        let sweptSnapshots = 0
+        const reasoningStreamId = getReasoningStreamId(content)
+        if (reasoningStreamId !== null) {
+            sweptSnapshots += deleteLiveReasoningSnapshots(db, sessionId, reasoningStreamId, message.id)
+        }
+        const textStreamId = getTextStreamId(content)
+        if (textStreamId !== null) {
+            sweptSnapshots += deleteLiveTextSnapshots(db, sessionId, textStreamId, message.id)
+        }
+        return { message, updated: false as const, sweptSnapshots }
+    })()
 }
 
 /** Paginate messages by COALESCE(invoked_at, created_at) DESC, seq DESC.
@@ -1557,22 +1724,45 @@ export function deleteQueuedMessageById(
  *  First-write-wins: rows with a non-NULL invoked_at are not updated.  A duplicate
  *  ack (e.g. a CLI re-emit) would otherwise re-stamp the timestamp and shuffle
  *  the message's position in the byPosition-ordered thread. */
+/** Mark rows invoked by the session-end sweep, not by a runtime ACK (#1717). */
+export function markMessagesSwept(
+    db: Database,
+    sessionId: string,
+    localIds: string[],
+    sweptAt: number
+): number {
+    if (localIds.length === 0) return 0
+    const placeholders = localIds.map(() => '?').join(', ')
+    return prepareCached(db,
+        `UPDATE messages SET swept_at = ?
+         WHERE session_id = ? AND local_id IN (${placeholders})`
+    ).run(sweptAt, sessionId, ...localIds).changes
+}
+
 export function markMessagesInvoked(
     db: Database,
     sessionId: string,
     localIds: string[],
-    invokedAt: number
+    invokedAt: number,
+    options?: { agentDelivered?: boolean }
 ): number {
     if (localIds.length === 0) return 0
     return runInTransaction(db, () => {
         const placeholders = localIds.map(() => '?').join(', ')
         const changes = prepareCached(db,
             `UPDATE messages
-             SET invoked_at = ?, delivery_state = 'queued'
+             SET invoked_at = ?,
+                 agent_delivered = ?,
+                 delivery_state = 'queued'
              WHERE session_id = ?
                AND local_id IN (${placeholders})
                AND invoked_at IS NULL`
-        ).run(invokedAt, sessionId, ...localIds).changes
+        ).run(
+            invokedAt,
+            options?.agentDelivered === false ? 0 : 1,
+            sessionId,
+            ...localIds
+        ).changes
         if (changes > 0) {
             const rows = prepareCached(db, `
                 SELECT id, session_id, content, created_at, seq, invoked_at
@@ -1783,10 +1973,11 @@ export function mergeSessionMessages(
     const oldMaxSeq = getMaxSeq(db, fromSessionId)
     const newMaxSeq = getMaxSeq(db, toSessionId)
 
-    try {
-        db.exec('BEGIN')
-
+    return db.transaction(() => {
         if (newMaxSeq > 0 && oldMaxSeq > 0) {
+            // Only `seq` moves. Nothing the notify ordering depends on is a
+            // position any more, precisely because this renumbering makes
+            // cross-session positions synthetic rather than real (#1717).
             prepareCached(db,
                 'UPDATE messages SET seq = seq + ? WHERE session_id = ?'
             ).run(oldMaxSeq, toSessionId)
@@ -1807,9 +1998,19 @@ export function mergeSessionMessages(
             // (markMessagesInvoked matches by local_id), so leaving invoked_at
             // NULL would strand the row in the queued floating bar forever.
             // Use COALESCE so an already-invoked row keeps its server timestamp.
+            //
+            // A row synthesized this way was never actually handed to the
+            // agent — it is settled purely to unstick the floating bar, not
+            // because anything happened. Without agent_delivered = 0, it
+            // still passes isDeliveredOperatorReply and can stand in as the
+            // reply that answered a footer nothing ever actually answered
+            // (#1717 cold-review round 36). Only for rows that were still
+            // queued: an already-invoked row's recorded delivery state is
+            // real evidence and must not be overwritten.
             prepareCached(db,
                 `UPDATE messages
                  SET local_id = NULL,
+                     agent_delivered = CASE WHEN invoked_at IS NULL THEN 0 ELSE agent_delivered END,
                      invoked_at = COALESCE(invoked_at, created_at)
                  WHERE session_id = ? AND local_id IN (${placeholders})`
             ).run(fromSessionId, ...localIds)
@@ -1850,12 +2051,8 @@ export function mergeSessionMessages(
             bumpMessageEpoch(db, toSessionId)
         }
 
-        db.exec('COMMIT')
         return { moved: result.changes, oldMaxSeq, newMaxSeq }
-    } catch (error) {
-        db.exec('ROLLBACK')
-        throw error
-    }
+    })()
 }
 
 /**
@@ -1900,7 +2097,10 @@ export function truncateMessagesFromLocalId(
         localId?: string | null
         createdAt?: number
         invokedAt?: number | null
-    }> = []
+    }> = [],
+    // Rows created after the rewind was dispatched have a higher seq and
+    // must survive a delayed or recovery cut.
+    upToSeq: number = Number.MAX_SAFE_INTEGER
 ): { deleted: number; inserted: number; epoch: number } {
     return db.transaction(() => {
         const target = prepareCached(db, `
@@ -1917,19 +2117,21 @@ export function truncateMessagesFromLocalId(
         const deletedRows = prepareCached(db, `
             SELECT id FROM messages
             WHERE session_id = ?
+              AND seq <= ?
               AND (
                 COALESCE(invoked_at, created_at) > ?
                 OR (COALESCE(invoked_at, created_at) = ? AND seq >= ?)
               )
-        `).all(sessionId, target.position_at, target.position_at, target.seq) as Array<{ id: string }>
+        `).all(sessionId, upToSeq, target.position_at, target.position_at, target.seq) as Array<{ id: string }>
         const deleted = prepareCached(db, `
             DELETE FROM messages
             WHERE session_id = ?
+              AND seq <= ?
               AND (
                 COALESCE(invoked_at, created_at) > ?
                 OR (COALESCE(invoked_at, created_at) = ? AND seq >= ?)
               )
-        `).run(sessionId, target.position_at, target.position_at, target.seq)
+        `).run(sessionId, upToSeq, target.position_at, target.position_at, target.seq)
         invalidateMessageContentSearchInjectedTurnCache(db, [sessionId])
         for (const row of deletedRows) removeMessageContentSearchIndex(db, row.id)
 

@@ -4,6 +4,7 @@ import { useParams } from '@tanstack/react-router'
 import { useTranslation } from '@/lib/use-translation'
 import { LoadingState } from '@/components/LoadingState'
 import { MarkdownRenderer } from '@/components/MarkdownRenderer'
+import { randomId } from '@/lib/randomId'
 import type { PublicStudioResponse, StudioPostKind } from '@/types/api'
 
 const GUEST_ID_KEY = 'hapi.studio.guestId'
@@ -12,7 +13,7 @@ const GUEST_NAME_KEY = 'hapi.studio.guestName'
 function getGuestId(): string {
     const existing = localStorage.getItem(GUEST_ID_KEY)
     if (existing) return existing
-    const id = `guest-${crypto.randomUUID()}`
+    const id = `guest-${randomId()}`
     localStorage.setItem(GUEST_ID_KEY, id)
     return id
 }

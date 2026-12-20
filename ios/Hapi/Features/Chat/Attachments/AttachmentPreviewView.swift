@@ -49,27 +49,34 @@ struct AttachmentPreviewView: View {
         case unavailable
     }
 
-    @State private var phase: Phase
+    /// Keyed by `cacheKey` so recycled hosting cells never display another
+    /// attachment's decoded phase.
+    @State private var decoded: (key: String, phase: Phase)?
     @State private var imageOpen = false
     @State private var sharePayload: ActivitySharePayload?
     @State private var saveErrorOutcome: ImageSaveOutcome?
-
-    init(attachment: AttachmentMetadata) {
-        self.attachment = attachment
-        if attachment.mimeType.hasPrefix("image/"),
-           let previewUrl = attachment.previewUrl,
-           let cached = AttachmentPreviewCache.shared.image(forKey: Self.cacheKey(id: attachment.id, previewUrl: previewUrl)) {
-            _phase = State(initialValue: .ready(cached))
-        } else {
-            _phase = State(initialValue: .loading)
-        }
-    }
 
     private static func cacheKey(id: String, previewUrl: String) -> String {
         id.isEmpty ? "preview-\(previewUrl.hashValue)" : "\(id)#\(previewUrl.count)"
     }
 
+    private var currentPhase: Phase {
+        guard attachment.mimeType.hasPrefix("image/"),
+              let previewUrl = attachment.previewUrl else {
+            return .unavailable
+        }
+        let key = Self.cacheKey(id: attachment.id, previewUrl: previewUrl)
+        if let cached = AttachmentPreviewCache.shared.image(forKey: key) {
+            return .ready(cached)
+        }
+        if let decoded, decoded.key == key {
+            return decoded.phase
+        }
+        return .loading
+    }
+
     var body: some View {
+        let phase = currentPhase
         Group {
             if !attachment.mimeType.hasPrefix("image/") || attachment.previewUrl == nil {
                 AttachmentChipView(attachment: attachment)
@@ -126,7 +133,7 @@ struct AttachmentPreviewView: View {
             }
         }
         .fullScreenCover(isPresented: $imageOpen) {
-            if case .ready(let image) = phase {
+            if case .ready(let image) = currentPhase {
                 ZoomableImageViewer(
                     image: image,
                     title: attachment.filename,
@@ -162,22 +169,22 @@ struct AttachmentPreviewView: View {
 
     private func decode() async {
         guard let previewUrl = attachment.previewUrl else {
-            phase = .unavailable
             return
         }
         let key = Self.cacheKey(id: attachment.id, previewUrl: previewUrl)
         if let cached = AttachmentPreviewCache.shared.image(forKey: key) {
-            phase = .ready(cached)
+            decoded = (key, .ready(cached))
             return
         }
         // Nonisolated async helper — runs off the main actor.
-        let decoded = await Self.decodeImage(previewUrl: previewUrl)
-        if let decoded {
-            let image = UIImage(cgImage: decoded, scale: 1, orientation: .up)
+        let decodedCGImage = await Self.decodeImage(previewUrl: previewUrl)
+        guard !Task.isCancelled else { return }
+        if let decodedCGImage {
+            let image = UIImage(cgImage: decodedCGImage, scale: 1, orientation: .up)
             AttachmentPreviewCache.shared.store(image, forKey: key)
-            phase = .ready(image)
+            decoded = (key, .ready(image))
         } else {
-            phase = .unavailable
+            decoded = (key, .unavailable)
         }
     }
 

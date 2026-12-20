@@ -1,4 +1,7 @@
+import { HubClock } from '@/lib/hubClock'
+import type { AttachedJob } from '@hapi/protocol'
 import type { BranchConversationRequest, BranchConversationResponse } from '@hapi/protocol/apiTypes'
+import { isAuthRejectionStatus } from '@/lib/authConnection'
 import type {
     AttachmentMetadata,
     AbortChunkedUploadResponse,
@@ -27,6 +30,8 @@ import type {
     MachinesResponse,
     MessageContextResponse,
     MessagesResponse,
+    CursorImportSessionsResponse,
+    CursorLocalSessionsResponse,
     OpencodeImportSessionsResponse,
     OpencodeLocalSessionsResponse,
     PermissionMode,
@@ -45,6 +50,7 @@ import type {
     SessionResponse,
     SessionContentMatchesResponse,
     SessionTitleSuggestionResponse,
+    ScratchlistSessionIdsResponse,
     SessionsResponse,
     StudioAccessMode,
     StudioOwnerResponse,
@@ -247,6 +253,32 @@ function parseErrorDisplay(bodyText: string): string | undefined {
     }
 }
 
+const MAX_ERROR_BODY_IN_MESSAGE = 300
+const HTML_ERROR_BODY_PLACEHOLDER = '(HTML error page omitted)'
+
+/**
+ * Error-body text that is safe to put in `Error.message`. A reverse proxy in
+ * front of the hub can answer with its own HTML error page (e.g. a Cloudflare
+ * 524); that page must not surface verbatim wherever the message is shown.
+ * Short plain-text proxy errors (`error code: 502`) stay visible, and long
+ * text is capped. Callers keep the raw body in `ApiError.body`.
+ */
+export function errorBodyForMessage(body: string, contentType: string | null): string {
+    const trimmed = body.trim()
+    if (!trimmed) return ''
+    const head = trimmed.slice(0, 64).toLowerCase()
+    if (
+        contentType?.toLowerCase().includes('text/html')
+        || head.startsWith('<!doctype html')
+        || head.startsWith('<html')
+    ) {
+        return HTML_ERROR_BODY_PLACEHOLDER
+    }
+    return trimmed.length > MAX_ERROR_BODY_IN_MESSAGE
+        ? `${trimmed.slice(0, MAX_ERROR_BODY_IN_MESSAGE)}…`
+        : trimmed
+}
+
 /**
  * User-facing message for a failed API call: unwrap the hub's human error
  * string instead of leaking the raw `HTTP <status>: <body>` envelope.
@@ -273,10 +305,12 @@ export class ApiError extends Error {
 }
 
 export class ApiClient {
+    readonly hubClock = new HubClock()
     private token: string
     private readonly baseUrl: string | null
     private readonly getToken: (() => string | null) | null
     private readonly onUnauthorized: (() => Promise<string | null>) | null
+    private followUpDefaultSupport: Promise<boolean> | null = null
 
     constructor(token: string, options?: ApiClientOptions) {
         this.token = token
@@ -336,7 +370,7 @@ export class ApiClient {
             const body = await res.text().catch(() => '')
             const code = parseErrorCode(body)
             throw new ApiError(
-                `HTTP ${res.status} ${res.statusText}: ${body}`,
+                `HTTP ${res.status} ${res.statusText}: ${errorBodyForMessage(body, res.headers.get('content-type'))}`,
                 res.status,
                 code,
                 body || undefined
@@ -347,18 +381,30 @@ export class ApiClient {
     }
 
     async authenticate(
-        auth: { initData: string } | { accessToken: string } | { passkeySession: string }
+        auth: { initData: string } | { accessToken: string } | { passkeySession: string },
+        options?: { signal?: AbortSignal }
     ): Promise<AuthResponse> {
         const res = await fetchThroughAuthProxy(this.buildUrl('/api/auth'), {
             method: 'POST',
             headers: { 'content-type': 'application/json' },
-            body: JSON.stringify(auth)
+            body: JSON.stringify(auth),
+            ...(options?.signal ? { signal: options.signal } : {})
         })
 
         if (!res.ok) {
-            const body = await res.text().catch(() => '')
+            let body: string
+            try { body = await res.text() }
+            catch (error) {
+                // Headers already establish a transient server failure. A partial
+                // credential rejection must still remain retryable.
+                if (!isAuthRejectionStatus(res.status)) {
+                    throw new ApiError(`Auth failed: HTTP ${res.status} ${res.statusText}`, res.status)
+                }
+                throw error
+            }
             const code = parseErrorCode(body)
-            const detail = body ? `: ${body}` : ''
+            const shown = errorBodyForMessage(body, res.headers.get('content-type'))
+            const detail = shown ? `: ${shown}` : ''
             throw new ApiError(`Auth failed: HTTP ${res.status} ${res.statusText}${detail}`, res.status, code, body || undefined)
         }
 
@@ -375,7 +421,8 @@ export class ApiClient {
         if (!res.ok) {
             const text = await res.text().catch(() => '')
             const code = parseErrorCode(text)
-            const detail = text ? `: ${text}` : ''
+            const shown = errorBodyForMessage(text, res.headers.get('content-type'))
+            const detail = shown ? `: ${shown}` : ''
             throw new ApiError(`${label}: HTTP ${res.status} ${res.statusText}${detail}`, res.status, code, text || undefined)
         }
         return await res.json() as T
@@ -410,7 +457,8 @@ export class ApiClient {
         if (!res.ok) {
             const body = await res.text().catch(() => '')
             const code = parseErrorCode(body)
-            const detail = body ? `: ${body}` : ''
+            const shown = errorBodyForMessage(body, res.headers.get('content-type'))
+            const detail = shown ? `: ${shown}` : ''
             throw new ApiError(`Bind failed: HTTP ${res.status} ${res.statusText}${detail}`, res.status, code, body || undefined)
         }
 
@@ -433,7 +481,15 @@ export class ApiClient {
     }
 
     async getSessions(): Promise<SessionsResponse> {
-        return await this.request<SessionsResponse>('/api/sessions')
+        const sample = this.hubClock.beginSample()
+        const response = await this.request<SessionsResponse>('/api/sessions')
+        if (response.serverTime !== undefined) this.hubClock.observe(response.serverTime, sample)
+        return response
+    }
+
+    async getScratchlistSessionIds(): Promise<string[]> {
+        const response = await this.request<ScratchlistSessionIdsResponse>('/api/sessions/scratchlist-status')
+        return response.sessionIds
     }
 
     async getHealth(): Promise<HubHealthResponse> {
@@ -590,6 +646,20 @@ export class ApiClient {
         })
     }
 
+    async getCursorSessions(cwd?: string | null, machineId?: string | null): Promise<CursorLocalSessionsResponse> {
+        const params = new URLSearchParams()
+        if (cwd?.trim()) params.set('cwd', cwd.trim())
+        if (machineId?.trim()) params.set('machineId', machineId.trim())
+        const query = params.size ? `?${params.toString()}` : ''
+        return await this.request<CursorLocalSessionsResponse>(`/api/cursor/sessions${query}`)
+    }
+
+    async importCursorSessions(payload: { sessionIds: string[]; cwd?: string | null; machineId?: string | null }): Promise<CursorImportSessionsResponse> {
+        return await this.request<CursorImportSessionsResponse>('/api/cursor/import-sessions', {
+            method: 'POST',
+            body: JSON.stringify(payload)
+        })
+    }
     async archiveCodexSession(sessionId: string, machineId?: string | null): Promise<CodexArchiveSessionResponse> {
         return await this.request<CodexArchiveSessionResponse>('/api/codex/archive-session', {
             method: 'POST',
@@ -1140,6 +1210,10 @@ export class ApiClient {
         scheduledAt?: number | null,
         deliveryMode?: MessageDeliveryMode,
     ): Promise<void> {
+        // No explicit mode: the hub applies its follow-up default. Hubs that do
+        // not advertise one reject `default`, so ask those to queue instead.
+        const resolvedDeliveryMode = deliveryMode
+            ?? (await this.hubSupportsFollowUpDefault() ? 'default' : 'queue')
         await this.request(`/api/sessions/${encodeURIComponent(sessionId)}/messages`, {
             method: 'POST',
             body: JSON.stringify({
@@ -1147,7 +1221,7 @@ export class ApiClient {
                 localId: localId ?? undefined,
                 attachments: attachments ?? undefined,
                 scheduledAt: scheduledAt ?? undefined,
-                deliveryMode: deliveryMode ?? undefined,
+                deliveryMode: resolvedDeliveryMode,
             })
         })
     }
@@ -1330,7 +1404,7 @@ export class ApiClient {
         if (!res.ok) {
             const detail = body?.error ?? text
             throw new ApiError(
-                `HTTP ${res.status} ${res.statusText}: ${detail}`,
+                `HTTP ${res.status} ${res.statusText}: ${body?.error ?? errorBodyForMessage(text, res.headers.get('content-type'))}`,
                 res.status,
                 undefined,
                 detail || undefined
@@ -1412,7 +1486,7 @@ export class ApiClient {
         if (parsed && typeof parsed === 'object' && 'ok' in parsed) {
             return parsed
         }
-        throw new Error(`HTTP ${res.status} ${res.statusText}: ${text}`)
+        throw new Error(`HTTP ${res.status} ${res.statusText}: ${errorBodyForMessage(text, res.headers.get('content-type'))}`)
     }
 
     async switchSession(sessionId: string): Promise<void> {
@@ -1517,7 +1591,25 @@ export class ApiClient {
     }
 
     async getHubSettings(): Promise<HubSettingsResponse> {
-        return await this.request<HubSettingsResponse>('/api/hub-settings')
+        const settings = await this.request<HubSettingsResponse>('/api/hub-settings')
+        this.followUpDefaultSupport = Promise.resolve(settings.followUpDefault !== undefined)
+        return settings
+    }
+
+    /** Hubs before the follow-up default omit `followUpDefault` and reject `deliveryMode: 'default'`. */
+    private hubSupportsFollowUpDefault(): Promise<boolean> {
+        if (this.followUpDefaultSupport) return this.followUpDefaultSupport
+        const probe: Promise<boolean> = this.getHubSettings()
+            .then((settings) => settings.followUpDefault !== undefined)
+            .catch(() => {
+                // Another settings read may have succeeded meanwhile; use it.
+                if (this.followUpDefaultSupport !== probe) return this.followUpDefaultSupport ?? false
+                // Queue this send; ask again on the next one.
+                this.followUpDefaultSupport = null
+                return false
+            })
+        this.followUpDefaultSupport = probe
+        return probe
     }
 
     async updateHubSettings(settings: UpdateHubSettingsRequest): Promise<HubSettingsResponse> {
@@ -1793,9 +1885,17 @@ export class ApiClient {
         })
     }
 
+    async setSessionTranslateInput(sessionId: string, enabled: boolean): Promise<void> {
+        await this.request(`/api/sessions/${encodeURIComponent(sessionId)}`, {
+            method: 'PATCH',
+            body: JSON.stringify({ translateInput: enabled })
+        })
+    }
+
     async getFeatures(): Promise<{
         githubPrAwareness: { enabled: boolean; source: 'env' | 'file' | 'default' }
         prChipDisplay: import('@hapi/protocol').PrChipDisplayProfile
+        inputTranslation?: { available: boolean }
     }> {
         return await this.request('/api/features')
     }
@@ -1803,6 +1903,7 @@ export class ApiClient {
     async patchFeatures(patch: { githubPrAwareness?: boolean }): Promise<{
         githubPrAwareness: { enabled: boolean; source: 'env' | 'file' | 'default' }
         prChipDisplay: import('@hapi/protocol').PrChipDisplayProfile
+        inputTranslation?: { available: boolean }
     }> {
         return await this.request('/api/features', {
             method: 'PATCH',
@@ -1863,6 +1964,26 @@ export class ApiClient {
         await this.request(`/api/sessions/${encodeURIComponent(sessionId)}/group`, {
             method: 'PUT',
             body: JSON.stringify({ group })
+        })
+    }
+
+    /** #1717: manually mark a blocked session as not blocked, with a rationale. */
+    async acknowledgeSessionBlocked(
+        sessionId: string,
+        reason: string,
+        observed?: { at: number; key: string }
+    ): Promise<void> {
+        await this.request(`/api/sessions/${encodeURIComponent(sessionId)}/blocked-ack`, {
+            method: 'PUT',
+            body: JSON.stringify(observed === undefined
+                ? { reason }
+                : { reason, observedAt: observed.at, observedKey: observed.key })
+        })
+    }
+
+    async clearStaleSessionJob(sessionId: string, job: AttachedJob): Promise<void> {
+        await this.request(`/api/sessions/${encodeURIComponent(sessionId)}/jobs/${encodeURIComponent(job.key)}/clear-stale`, {
+            method: 'POST', body: JSON.stringify({ runId: job.runId, startedAt: job.startedAt, heartbeatAt: job.heartbeatAt })
         })
     }
 

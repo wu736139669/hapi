@@ -1,5 +1,6 @@
 import type { AgentState } from "@/api/types";
 import type { PermissionMode } from "@hapi/protocol/types";
+import { isHapiDisplayLinksToolName } from '@hapi/protocol';
 import { RPC_METHODS } from '@hapi/protocol/rpcMethods';
 
 type RpcHandlerManagerLike = {
@@ -15,6 +16,7 @@ export type AutoApprovalRuleSet = {
     alwaysToolNameHints?: string[];
     alwaysToolIdHints?: string[];
     writeToolNameHints?: string[];
+    exactToolNames?: readonly string[];
 };
 
 const AUTO_APPROVE_TOOL_NAME_HINTS = [
@@ -63,6 +65,18 @@ function isVerifiedHapiLinkPrTool(toolName: string, context?: AutoApprovalContex
     }
     return false
 }
+
+/**
+ * Auto-approve display_links only with trusted HAPI MCP elicitation provenance.
+ * ACP titles / rawInput names are spoofable (same as session_job / link_pr) —
+ * matching HAPI_SESSION_ID's per-session tool name is not proof of origin.
+ */
+function isVerifiedHapiDisplayLinksTool(toolName: string, context?: AutoApprovalContext): boolean {
+    if (!isHapiDisplayLinksToolName(toolName)) {
+        return false
+    }
+    return context?.trustedHapiMcp === true
+}
 // session_job is intentionally NOT in this name-only allowlist: ACP titles are
 // spoofable (tool-name derivation prefers backend title). Auto-approve only via
 // trusted HAPI bridge config (Codex tools map / Claude --allowedTools).
@@ -103,6 +117,9 @@ export function resolveToolAutoApprovalDecision(
         alwaysToolIdHints: ruleOverrides?.alwaysToolIdHints ?? AUTO_APPROVE_TOOL_ID_HINTS,
         writeToolNameHints: ruleOverrides?.writeToolNameHints ?? AUTO_APPROVE_WRITE_TOOL_HINTS
     };
+    const exactToolNames = ruleOverrides?.exactToolNames
+        ? new Set(ruleOverrides.exactToolNames.map((name) => name.toLowerCase()))
+        : AUTO_APPROVE_EXACT_TOOL_NAMES;
 
     const lowerTool = toolName.toLowerCase();
     const lowerId = toolCallId.toLowerCase();
@@ -118,8 +135,14 @@ export function resolveToolAutoApprovalDecision(
         return decisionForMode;
     }
 
+    // Paint-only Cursor MCP tool — trusted HAPI MCP elicitation only.
+    // ACP permission titles are not provenance; keep the operator prompt.
+    if (isVerifiedHapiDisplayLinksTool(toolName, context)) {
+        return decisionForMode;
+    }
+
     if (
-        AUTO_APPROVE_EXACT_TOOL_NAMES.has(lowerTool)
+        exactToolNames.has(lowerTool)
         || rules.alwaysToolNameHints.some((name) => lowerTool.includes(name))
     ) {
         return decisionForMode;

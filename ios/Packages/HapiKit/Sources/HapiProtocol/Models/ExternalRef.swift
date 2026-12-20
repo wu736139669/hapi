@@ -6,7 +6,7 @@ import Foundation
 /// The wire union currently has one member (`github_pr`). Declared tolerantly
 /// with optional detail fields so an unknown future kind cannot fail the whole
 /// session summary decode.
-public struct ExternalRef: Codable, Equatable, Sendable {
+public struct ExternalRef: Codable, Equatable, Identifiable, Sendable {
     public var kind: String
     public var repo: String?
     public var number: Int?
@@ -27,8 +27,10 @@ public struct ExternalRef: Codable, Equatable, Sendable {
     /// Opaque estate classifier code; unknown values pass through.
     public var estateCode: String?
 
+    public var id: String { "\(kind):\(repo ?? "")#\(number ?? 0)" }
+
     public init(
-        kind: String,
+        kind: String = "github_pr",
         repo: String? = nil,
         number: Int? = nil,
         url: String? = nil,

@@ -34,6 +34,7 @@ import {
     minFutureScheduledAtBySessionIds,
     countMessages,
     markMessagesInvoked,
+    markMessagesSwept,
     markMessagesIndeterminate,
     markDispatchingMessagesIndeterminate,
     setMessagesDeliveryState,
@@ -41,10 +42,16 @@ import {
     mergeSessionMessages,
     moveUninvokedScheduledMessages,
     moveUninvokedMessages,
+    type CopyStoredMessageInput,
     copyMessageToSession as copyStoredMessageToSession,
     copyMessagesToSession as copyStoredMessagesToSession,
+    addMessageSweepingLiveSnapshots,
+    deleteLiveTextSnapshots,
     getAllMessages,
+    getInvokedMessages,
     getMessagesAfterSeq,
+    getMessagesPage,
+    getMaxSeq,
     getMinSeq,
     getMessageSeqById,
     getMessageById,
@@ -56,6 +63,7 @@ import {
     type MessagePosition,
     type FutureScheduledMessageStats,
     type UpsertToolCallResult,
+    type AddMessageSweepResult,
 } from './messages'
 import {
     hasPotentiallyIncompleteMessageContent,
@@ -76,8 +84,21 @@ export class MessageStore {
         return truncateOpenCodeRewind(this.db, sessionId, cutoffSeq, boundaryId)
     }
 
-    addMessage(sessionId: string, content: unknown, localId?: string, scheduledAt?: number | null, createdAt?: number): StoredMessage {
-        return addMessage(this.db, sessionId, content, localId, scheduledAt, createdAt)
+    addMessage(sessionId: string, content: unknown, localId?: string, scheduledAt?: number | null, createdAt?: number, receivedAt?: number): StoredMessage {
+        return addMessage(this.db, sessionId, content, localId, scheduledAt, createdAt, receivedAt)
+    }
+    addMessageSweepingLiveSnapshots(
+        sessionId: string,
+        content: unknown,
+        localId?: string,
+        scheduledAt?: number | null,
+        createdAt?: number
+    ): AddMessageSweepResult {
+        return addMessageSweepingLiveSnapshots(this.db, sessionId, content, localId, scheduledAt, createdAt)
+    }
+
+    deleteLiveTextSnapshots(sessionId: string, streamId: string, keepMessageId?: string): number {
+        return deleteLiveTextSnapshots(this.db, sessionId, streamId, keepMessageId)
     }
 
     upsertToolCallMessage(sessionId: string, content: unknown, callId: string, localId?: string, createdAt?: number): UpsertToolCallResult {
@@ -104,7 +125,7 @@ export class MessageStore {
 
     copyMessageToSession(
         sessionId: string,
-        message: Pick<StoredMessage, 'content' | 'createdAt' | 'localId' | 'invokedAt' | 'scheduledAt' | 'deliveryState'>
+        message: CopyStoredMessageInput
     ): StoredMessage {
         // 中文注释：重复会话合并时需要保留源消息的时间戳和排队信息，因此走专门的复制入口而不是普通 addMessage。
         return copyStoredMessageToSession(this.db, sessionId, message)
@@ -112,7 +133,7 @@ export class MessageStore {
 
     copyMessagesToSession(
         sessionId: string,
-        messages: Array<Pick<StoredMessage, 'content' | 'createdAt' | 'localId' | 'invokedAt' | 'scheduledAt' | 'deliveryState'>>
+        messages: CopyStoredMessageInput[]
     ): number {
         return copyStoredMessagesToSession(this.db, sessionId, messages)
     }
@@ -121,8 +142,20 @@ export class MessageStore {
         return getAllMessages(this.db, sessionId)
     }
 
+    getInvokedMessages(sessionId: string): StoredMessage[] {
+        return getInvokedMessages(this.db, sessionId)
+    }
+
     getMessagesAfterSeq(sessionId: string, afterSeq: number): StoredMessage[] {
         return getMessagesAfterSeq(this.db, sessionId, afterSeq)
+    }
+
+    getMessagesPage(sessionId: string, afterSeq: number, limit: number): StoredMessage[] {
+        return getMessagesPage(this.db, sessionId, afterSeq, limit)
+    }
+
+    getMaxSeq(sessionId: string): number {
+        return getMaxSeq(this.db, sessionId)
     }
 
     getMinSeq(sessionId: string): number | null {
@@ -276,8 +309,17 @@ export class MessageStore {
         return claimIndeterminateMessage(this.db, sessionId, messageId)
     }
 
-    markMessagesInvoked(sessionId: string, localIds: string[], invokedAt: number): number {
-        return markMessagesInvoked(this.db, sessionId, localIds, invokedAt)
+    markMessagesSwept(sessionId: string, localIds: string[], sweptAt: number): number {
+        return markMessagesSwept(this.db, sessionId, localIds, sweptAt)
+    }
+
+    markMessagesInvoked(
+        sessionId: string,
+        localIds: string[],
+        invokedAt: number,
+        options?: { agentDelivered?: boolean }
+    ): number {
+        return markMessagesInvoked(this.db, sessionId, localIds, invokedAt, options)
     }
 
     markDispatchingMessagesIndeterminate(sessionId: string): string[] {
@@ -316,8 +358,9 @@ export class MessageStore {
             localId?: string | null
             createdAt?: number
             invokedAt?: number | null
-        }> = []
+        }> = [],
+        upToSeq?: number
     ): { deleted: number; inserted: number; epoch: number } {
-        return truncateMessagesFromLocalId(this.db, sessionId, localId, replacement)
+        return truncateMessagesFromLocalId(this.db, sessionId, localId, replacement, upToSeq)
     }
 }

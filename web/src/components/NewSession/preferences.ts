@@ -1,7 +1,7 @@
 import {
     CREATABLE_AGENT_FLAVORS,
     getPermissionModesForFlavor,
-    resolveHapiYoloPermissionMode,
+    usesSharedPermissionModeState,
     type AgentFlavor,
     type PermissionMode
 } from '@hapi/protocol'
@@ -12,28 +12,25 @@ import {
 import {
     CLAUDE_EFFORT_OPTIONS,
     CODEX_REASONING_EFFORT_OPTIONS,
-    MODEL_OPTIONS,
     type AgentType,
     type CodexReasoningEffort,
     type LaunchEffort,
     type NewSessionServiceTier
 } from './types'
-import {
-    LEGACY_YOLO_BRIDGE_AGENTS,
-    usesCodexFamilyPermissionModes,
-    usesSharedPermissionModeState
-} from '@/lib/codexFamilyPermissionAgents'
 
 const AGENT_STORAGE_KEY = 'hapi:newSession:agent'
 const YOLO_STORAGE_KEY = 'hapi:newSession:yolo'
 const LAUNCH_SETTINGS_STORAGE_PREFIX = 'hapi:newSession:launchSettings:v1'
 
+/** Last-used launch knobs per machine + agent. Model and permission mode are
+ * not remembered: they always seed from hub peerSpawnDefaults (#2063). */
 export type PreferredLaunchSettings = {
-    model: string
-    cursorSelectedBase: string
     effort: LaunchEffort
     modelReasoningEffort: CodexReasoningEffort
     serviceTier?: NewSessionServiceTier
+}
+
+export type ResolvedLaunchSettings = PreferredLaunchSettings & {
     permissionMode?: PermissionMode
 }
 
@@ -143,26 +140,16 @@ export function loadPreferredLaunchSettings(
             return null
         }
         const parsed = JSON.parse(raw) as Partial<PreferredLaunchSettings>
-        if (!parsed || typeof parsed !== 'object' || typeof parsed.model !== 'string') {
+        if (!parsed || typeof parsed !== 'object') {
             return null
         }
-        const permissionMode = typeof parsed.permissionMode === 'string'
-            ? getPermissionModesForFlavor(agent).includes(parsed.permissionMode as PermissionMode)
-                ? parsed.permissionMode as PermissionMode
-                : 'default'
-            : undefined
         return {
-            model: parsed.model,
-            cursorSelectedBase: typeof parsed.cursorSelectedBase === 'string'
-                ? parsed.cursorSelectedBase
-                : 'auto',
             effort: typeof parsed.effort === 'string' ? parsed.effort : 'auto',
             modelReasoningEffort: typeof parsed.modelReasoningEffort === 'string'
                 ? parsed.modelReasoningEffort
                 : 'default',
             ...(agent === 'codex' && (parsed.serviceTier === 'fast' || parsed.serviceTier === 'standard')
-                ? { serviceTier: parsed.serviceTier } : {}),
-            ...(permissionMode ? { permissionMode } : {})
+                ? { serviceTier: parsed.serviceTier } : {})
         }
     } catch {
         return null
@@ -195,35 +182,8 @@ function resolvePreferredOptionValue(
 export function resolvePreferredLaunchSettings(
     agent: AgentType,
     preferred: PreferredLaunchSettings | null,
-    legacyYolo: boolean | null = false,
-    /**
-     * Upstream passes the hub permission mode here. The local fork's older
-     * callers pass the model catalog (a string array) in this position, so the
-     * two shapes are told apart at runtime; when an array arrives it keeps the
-     * local codex-family permission gating and `availableModelValues` wins.
-     */
-    hubPermissionModeOrModelValues?: PermissionMode | readonly string[],
-    availableModelValues?: readonly string[]
-): PreferredLaunchSettings {
-    const legacyCatalogArgument = Array.isArray(hubPermissionModeOrModelValues)
-        ? hubPermissionModeOrModelValues
-        : undefined
-    const hubPermissionMode = typeof hubPermissionModeOrModelValues === 'string'
-        ? hubPermissionModeOrModelValues
-        : undefined
-    const catalogValues = availableModelValues ?? legacyCatalogArgument
-    const preferredModel = preferred?.model ?? 'auto'
-    const staticModelValues = catalogValues ?? MODEL_OPTIONS[agent].map((option) => option.value)
-    // Kimi's catalog is dynamic (machine discovery); validating a saved alias
-    // against the static list would reset it to 'auto'. The settled-catalog
-    // effect in NewSession validates it once the real catalog has arrived.
-    // AGY families are also validated against the machine catalog after loading.
-    // Claude's catalog is dynamic too, and a saved Claude model is kept even
-    // when the catalog drops it (it is offered as "no longer listed").
-    // DSH also discovers its model catalog from the machine.
-    const model = staticModelValues.length > 0 && agent !== 'codex' && agent !== 'copilot' && agent !== 'kimi' && agent !== 'claude' && agent !== 'agy' && agent !== 'dsh'
-        ? resolvePreferredOptionValue(preferredModel, staticModelValues, 'auto')
-        : preferredModel
+    hubPermissionMode?: PermissionMode
+): ResolvedLaunchSettings {
     const effort = agent === 'claude'
         ? resolvePreferredOptionValue(
             preferred?.effort ?? 'auto',
@@ -240,52 +200,15 @@ export function resolvePreferredLaunchSettings(
             'default'
         )
         : (preferred?.modelReasoningEffort ?? 'default')
-    const usesSharedPermissionMode = !legacyCatalogArgument
-        && usesSharedPermissionModeState(agent)
-    const availablePermissionModes = getPermissionModesForFlavor(agent)
-    const preferredPermissionMode = preferred?.permissionMode
-    // Migrate a saved HAPI YOLO toggle into the native select (true → yolo-equivalent,
-    // false → Default). Absent key leaves hub/stock defaults in place.
-    const legacyYoloBridgeMode = preferredPermissionMode === undefined
-        && legacyYolo !== null
-        && LEGACY_YOLO_BRIDGE_AGENTS.includes(agent)
-        ? (legacyYolo
-            ? resolveHapiYoloPermissionMode(agent)
-            : resolvePermissionModeForFlavor('default', agent as AgentFlavor))
-        : null
+    const fallbackPermissionMode = resolvePermissionModeForFlavor('default', agent as AgentFlavor)
     const hubMode = hubPermissionMode
-        ? (() => {
-            const mapped = resolvePermissionModeForFlavor(
-                hubPermissionMode,
-                agent as AgentFlavor
-            )
-            return availablePermissionModes.includes(mapped) ? mapped : undefined
-        })()
+        ? resolvePermissionModeForFlavor(hubPermissionMode, agent as AgentFlavor)
         : undefined
-    const permissionMode = legacyCatalogArgument
-        // Local catalog-aware callers keep the fork's codex-family-only gate.
-        ? (usesCodexFamilyPermissionModes(agent)
-            ? preferredPermissionMode && availablePermissionModes.includes(preferredPermissionMode)
-                ? preferredPermissionMode
-                : agent === 'codex' && legacyYolo
-                    ? 'yolo'
-                    : 'default'
-            : undefined)
-        : usesSharedPermissionMode
-            ? preferredPermissionMode && availablePermissionModes.includes(preferredPermissionMode)
-                ? preferredPermissionMode
-                : preferredPermissionMode !== undefined
-                    // Explicit saved mode that left the launch catalog → Default,
-                    // never hub yolo (would upgrade sandboxed → unrestricted).
-                    ? resolvePermissionModeForFlavor('default', agent as AgentFlavor)
-                    : legacyYoloBridgeMode && availablePermissionModes.includes(legacyYoloBridgeMode)
-                        ? legacyYoloBridgeMode
-                        : hubMode ?? resolvePermissionModeForFlavor('default', agent as AgentFlavor)
-            : undefined
+    const permissionMode = usesSharedPermissionModeState(agent)
+        ? hubMode && getPermissionModesForFlavor(agent).includes(hubMode) ? hubMode : fallbackPermissionMode
+        : undefined
 
     return {
-        model,
-        cursorSelectedBase: preferred?.cursorSelectedBase ?? 'auto',
         effort,
         modelReasoningEffort,
         ...(agent === 'codex' && preferred?.serviceTier ? { serviceTier: preferred.serviceTier } : {}),

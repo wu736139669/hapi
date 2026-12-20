@@ -14,7 +14,7 @@ import {
     registerActiveAcpTransport,
     unregisterActiveAcpTransport
 } from './agentCliGuard';
-import { matchesAcpHttp2Cancel, matchesAcpRetryBackoff } from './acpStderrErrors';
+import { isNoiseStderrLine, matchesAcpHttp2Cancel, matchesAcpRetryBackoff } from './acpStderrErrors';
 
 /** Marks transport-level failures whose request outcome is unknown (unlike an
  * explicit JSON-RPC error response). */
@@ -421,11 +421,13 @@ export class AcpStdioTransport {
         this.writePayload(payload);
     }
 
-    async close(): Promise<void> {
+    /** Ends the agent process; resolves true once its whole process tree is confirmed gone. */
+    async close(): Promise<boolean> {
         this.process.stdin.end();
-        await killProcessByChildProcess(this.process);
+        const treeGone = await killProcessByChildProcess(this.process);
         this.releaseAgentCliGuard();
         this.markClosed(new Error('ACP transport closed'));
+        return treeGone;
     }
 
     private formatExitAttribution(code: number | null, signal: NodeJS.Signals | null): string {
@@ -660,6 +662,14 @@ export class AcpStdioTransport {
         }
 
         const lowerText = text.toLowerCase();
+
+        // Noise before any keyword rule. Chromium's own log lines carry level
+        // words (ERROR) and status codes in their message part and would read
+        // as an authentication failure or a missing model; a bare `Error:` has
+        // no message at all. Neither says anything about the agent's request.
+        if (isNoiseStderrLine(text)) {
+            return 'none';
+        }
 
         // Cursor rejects `--model` / config ids with this exact stderr shape.
         // Require at least one non-space after the colon so a split before the

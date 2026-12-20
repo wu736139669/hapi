@@ -19,6 +19,13 @@ export function decodePushKey(pushKey: string): Buffer | null {
     return decoded.length === PUSH_KEY_BYTES ? decoded : null
 }
 
+const pushPreferencesSchema = z.object({
+    ready: z.boolean().optional(),
+    permissionRequest: z.boolean().optional(),
+    inputRequest: z.boolean().optional(),
+    modelError: z.boolean().optional()
+})
+
 const registerSchema = z.object({
     token: z.string().min(1),
     platform: z.enum(['phone', 'wear', 'ios']),
@@ -29,7 +36,12 @@ const registerSchema = z.object({
      */
     pushKey: z.string().optional(),
     /** Optional per-device list of muted session IDs (suppresses alert pushes for this device only). */
-    mutedSessionIds: z.array(z.string().min(1).max(128)).max(500).optional()
+    mutedSessionIds: z.array(z.string().min(1).max(128)).max(500).optional(),
+    /**
+     * Optional per-device push event filter. Omitted keys default to true;
+     * omitting the object entirely preserves any previously saved filter.
+     */
+    preferences: pushPreferencesSchema.optional()
 }).superRefine((data, ctx) => {
     if (data.platform === 'wear' || (data.platform === 'phone' && data.pushKey === undefined)) {
         return
@@ -47,7 +59,7 @@ const unregisterSchema = z.object({
     token: z.string().min(1)
 })
 
-export function createDevicesRoutes(store: Store): Hono<WebAppEnv> {
+export function createDevicesRoutes(store: Store, hubId?: string): Hono<WebAppEnv> {
     const app = new Hono<WebAppEnv>()
 
     app.post('/devices/register', async (c) => {
@@ -58,7 +70,7 @@ export function createDevicesRoutes(store: Store): Hono<WebAppEnv> {
         }
 
         const namespace = c.get('namespace')
-        const { token, platform, deviceId, pushKey, mutedSessionIds } = parsed.data
+        const { token, platform, deviceId, pushKey, mutedSessionIds, preferences } = parsed.data
         if (platform !== 'wear' && pushKey !== undefined) {
             // Store the canonical re-encoding so the send path always
             // decodes cleanly regardless of the client's padding style.
@@ -68,12 +80,13 @@ export function createDevicesRoutes(store: Store): Hono<WebAppEnv> {
                 platform,
                 deviceId,
                 pushKey: decoded.toString('base64'),
-                mutedSessionIds
+                mutedSessionIds,
+                preferences
             })
         } else {
-            store.fcm.upsertDevice(namespace, { token, platform, deviceId, mutedSessionIds })
+            store.fcm.upsertDevice(namespace, { token, platform, deviceId, mutedSessionIds, preferences })
         }
-        return c.json({ ok: true })
+        return c.json(hubId ? { ok: true, hubId } : { ok: true })
     })
 
     app.delete('/devices/register', async (c) => {

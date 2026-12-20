@@ -6,22 +6,31 @@ import UIKit
 
 /// Single-file viewer (A-M4a), the iOS take on web `file.tsx` / Android
 /// `FileViewerScreen`: diff mode (raw `git-diff-file` stdout through
-/// HapiUI's `UnifiedDiffParser` + `DiffTextView`, staged/unstaged toggle)
-/// ⇄ full mode (`CodeBlockView` with highlighting and its own copy button;
-/// markdown gets a Source/Preview toggle over the shared `MarkdownView`;
-/// images decode via `UIImage(data:)`). The title shows the file name over
-/// the middle-truncated path; the toolbar menu copies path/contents.
-///
-/// Chat citations may carry a line number; per-line highlighting inside the
-/// single-`Text` code block isn't cheap, so the viewer shows a "Line N" hint
-/// chip instead of scrolling/highlighting (same trade-off as Android B-M4c).
+/// HapiUI's `UnifiedDiffParser` + `DiffTextView`, staged/unstaged toggle, and
+/// tap-to-comment inline code review drafts) ⇄ full mode (`CodeBlockView` or
+/// `FocusedCodeFileView` when a citation carries `focusLine`, with scroll-to-line
+/// and highlight; markdown gets a Source/Preview toggle over `MarkdownView`;
+/// images decode via `UIImage(data:)`).
 struct FileViewerView: View {
+    private let session: HubSession
+    private let sessionId: String
+    private let onSendReviewPrompt: DiffReviewPromptSender?
     @State private var model: FileViewerModel
     @State private var zoomedImage: UIImage?
     @State private var sharePayload: ActivitySharePayload?
     @State private var saveErrorOutcome: ImageSaveOutcome?
+    @State private var selectedDiffLine: DiffLineSelection?
+    @State private var selectedDiffComment: DiffReviewComment?
+    @State private var scrollToFocusTrigger = 0
 
-    init(session: HubSession, route: FileViewerRoute) {
+    init(
+        session: HubSession,
+        route: FileViewerRoute,
+        onSendReviewPrompt: DiffReviewPromptSender? = nil
+    ) {
+        self.session = session
+        self.sessionId = route.sessionId
+        self.onSendReviewPrompt = onSendReviewPrompt
         _model = State(initialValue: FileViewerModel(
             sessionId: route.sessionId,
             path: route.path,
@@ -31,6 +40,14 @@ struct FileViewerView: View {
             requester: session.api,
             hasRenderableDiff: { !UnifiedDiffParser.parse($0).isEmpty }
         ))
+    }
+
+    private var fileCommentedLineKeys: Set<String> {
+        session.diffReview.commentedLineKeys(
+            forSession: sessionId,
+            path: model.path,
+            staged: model.staged
+        )
     }
 
     var body: some View {
@@ -56,21 +73,42 @@ struct FileViewerView: View {
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
             } else {
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 8) {
-                        modeToggleRow
-                        switch model.mode {
-                        case .diff:
-                            diffContent
-                        case .file:
-                            fileContent
+                ScrollViewReader { proxy in
+                    ScrollView {
+                        VStack(alignment: .leading, spacing: 8) {
+                            modeToggleRow
+                            switch model.mode {
+                            case .diff:
+                                diffContent
+                            case .file:
+                                fileContent
+                            }
+                        }
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 8)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    .onChange(of: isTextReadyForFocus) { _, ready in
+                        if ready, let line = model.focusLine {
+                            DispatchQueue.main.async {
+                                withAnimation(.easeInOut(duration: 0.2)) {
+                                    proxy.scrollTo(line, anchor: .center)
+                                }
+                            }
                         }
                     }
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 8)
-                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .onChange(of: scrollToFocusTrigger) {
+                        if let line = model.focusLine {
+                            withAnimation(.easeInOut(duration: 0.2)) {
+                                proxy.scrollTo(line, anchor: .center)
+                            }
+                        }
+                    }
                 }
             }
+        }
+        .safeAreaInset(edge: .bottom, spacing: 0) {
+            DiffReviewBar(session: session, sessionId: sessionId, onSendReviewPrompt: onSendReviewPrompt)
         }
         .hapiScreenSkinBackground()
         .navigationBarTitleDisplayMode(.inline)
@@ -90,6 +128,36 @@ struct FileViewerView: View {
             ToolbarItem(placement: .topBarTrailing) {
                 actionsMenu
             }
+        }
+        .sheet(item: $selectedDiffLine) { selection in
+            let kind = reviewLineKind(for: selection.line.kind)
+            let existing = selectedDiffComment
+            DiffReviewCommentSheet(
+                selection: selection,
+                path: model.path,
+                staged: model.staged,
+                existing: existing,
+                onSave: { commentText in
+                    session.diffReview.upsert(
+                        DiffReviewComment(
+                            id: existing?.id ?? UUID().uuidString,
+                            path: model.path,
+                            staged: model.staged,
+                            lineNumber: selection.lineNumber,
+                            lineKind: kind,
+                            hunkHeader: selection.hunkHeader,
+                            snippet: selection.snippet,
+                            comment: commentText
+                        ),
+                        sessionId: sessionId
+                    )
+                },
+                onDelete: existing.map { existingComment in
+                    {
+                        session.diffReview.delete(id: existingComment.id, sessionId: sessionId)
+                    }
+                }
+            )
         }
         .onAppear {
             model.start()
@@ -125,6 +193,20 @@ struct FileViewerView: View {
             )
         ) {
             Button("Close", role: .cancel) {}
+        }
+    }
+
+    private var isTextReadyForFocus: Bool {
+        guard model.mode == .file, model.focusLine != nil, !model.markdownPreview else { return false }
+        if case .text = model.content { return true }
+        return false
+    }
+
+    private func reviewLineKind(for kind: DiffLine.Kind) -> DiffReviewLineKind {
+        switch kind {
+        case .addition: .addition
+        case .deletion: .deletion
+        case .context, .noNewlineMarker: .context
         }
     }
 
@@ -177,7 +259,7 @@ struct FileViewerView: View {
     }
 
     /// Diff ⇄ File chips, the staged side toggle, the markdown
-    /// Source/Preview toggle, and the citation line hint — only the
+    /// Source/Preview toggle, and the tappable citation line chip — only the
     /// applicable controls show (Android `ModeToggleRow` parity).
     @ViewBuilder
     private var modeToggleRow: some View {
@@ -226,10 +308,19 @@ struct FileViewerView: View {
                     }
                 }
                 if let line = model.focusLine {
-                    Text("Line \(line, specifier: "%lld")")
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                        .padding(.leading, 4)
+                    Button {
+                        if model.mode != .file { model.setMode(.file) }
+                        if model.markdownPreview { model.setMarkdownPreview(false) }
+                        scrollToFocusTrigger += 1
+                    } label: {
+                        Text("Line \(line, specifier: "%lld")")
+                            .font(.caption2.weight(.medium))
+                            .foregroundStyle(.tint)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 3)
+                            .background(.tint.opacity(0.12), in: Capsule())
+                    }
+                    .buttonStyle(.plain)
                 }
                 Spacer(minLength: 0)
             }
@@ -264,7 +355,26 @@ struct FileViewerView: View {
         case .failed(let message):
             HintBlock(text: LocalizedNoticeMapper.map(message))
         case .ready(let unifiedDiff):
-            ParsedDiffView(unifiedDiff: unifiedDiff)
+            VStack(alignment: .leading, spacing: 6) {
+                Text("Tap any line to add a review comment")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 4)
+                ParsedDiffView(
+                    unifiedDiff: unifiedDiff,
+                    commentedLineKeys: fileCommentedLineKeys,
+                    onSelectLine: { selection in
+                        selectedDiffComment = session.diffReview.comment(
+                            forSession: sessionId,
+                            path: model.path,
+                            staged: model.staged,
+                            lineNumber: selection.lineNumber,
+                            lineKind: reviewLineKind(for: selection.line.kind)
+                        )
+                        selectedDiffLine = selection
+                    }
+                )
+            }
         }
     }
 
@@ -326,6 +436,9 @@ struct FileViewerView: View {
                 MarkdownView(markdown: text)
                     // The outer viewer already supplies 12pt on each side.
                     .hapiReadingColumn(horizontalInset: 4)
+            } else if let focusLine = model.focusLine {
+                FocusedCodeFileView(language: language, code: text, focusLine: focusLine)
+                    .frame(maxWidth: .infinity, alignment: .leading)
             } else {
                 CodeBlockView(language: language, code: text)
                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -338,12 +451,18 @@ struct FileViewerView: View {
 /// `DiffTextView`.
 private struct ParsedDiffView: View {
     let unifiedDiff: String
+    let commentedLineKeys: Set<String>
+    let onSelectLine: (DiffLineSelection) -> Void
     @State private var files: [DiffFile]?
 
     var body: some View {
         Group {
             if let files {
-                DiffTextView(files: files)
+                DiffTextView(
+                    files: files,
+                    commentedLineKeys: commentedLineKeys,
+                    onSelectLine: onSelectLine
+                )
             } else {
                 LoadingBlock()
             }

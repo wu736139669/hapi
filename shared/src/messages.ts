@@ -1,6 +1,7 @@
 import { fromMarkdown } from 'mdast-util-from-markdown'
 import { gfmFromMarkdown } from 'mdast-util-gfm'
 import { gfm } from 'micromark-extension-gfm'
+import { safeParseDisplayLinksInput } from './displayLinks'
 import { AGENT_MESSAGE_PAYLOAD_TYPE } from './modes'
 import { isObject } from './utils'
 
@@ -111,6 +112,66 @@ export function getReasoningStreamId(value: unknown): string | null {
 
 export function getLiveReasoningStreamId(value: unknown): string | null {
     return readReasoningStreamId(value, true)
+}
+
+/**
+ * Text-stream identity readers, the mirror of the reasoning pair above.
+ *
+ * ACP agents stream assistant text under one stable id too: the CLI buffers
+ * a segment and, on every typing pause, re-sends the growing buffer as a
+ * `streamSnapshot: true, live: true` message; the segment's boundary flush
+ * then re-sends the full text under the same id with no `live` marker (that
+ * settled copy is the survivor). Plain text messages carry no id and read as
+ * `null`, which means "keep it".
+ *
+ *  - `getTextStreamId` answers "which stream does this belong to" and matches
+ *    both live snapshots and the settled message, so the settled message can
+ *    trigger the cleanup of its own leftovers.
+ *  - `getTextLiveStreamId` answers "is this a replaceable snapshot" and only
+ *    matches rows safe to drop.
+ *  - `getTextSnapshotStreamId` matches any snapshot-marked row of a stream
+ *    (live or settled). Stored rows written before the hub learned to sweep
+ *    text streams carry no `live` marker at all, so the one-time backfill
+ *    cannot use the live reader — it groups on this one instead and keeps
+ *    the newest row per stream.
+ */
+function readTextStreamId(value: unknown, liveOnly: boolean): string | null {
+    const record = unwrapRoleWrappedRecordEnvelope(value)
+    if (record?.role !== 'agent') return null
+
+    const content = record.content
+    if (!isObject(content) || content.type !== AGENT_MESSAGE_PAYLOAD_TYPE) return null
+
+    const data = isObject(content.data) ? content.data : null
+    if (!data || data.type !== 'message') return null
+    if (liveOnly && data.live !== true) return null
+
+    const id = data.id
+    if (typeof id !== 'string' || id.trim().length === 0) return null
+    return id
+}
+
+export function getTextStreamId(value: unknown): string | null {
+    return readTextStreamId(value, false)
+}
+
+export function getTextLiveStreamId(value: unknown): string | null {
+    return readTextStreamId(value, true)
+}
+
+export function getTextSnapshotStreamId(value: unknown): string | null {
+    const record = unwrapRoleWrappedRecordEnvelope(value)
+    if (record?.role !== 'agent') return null
+
+    const content = record.content
+    if (!isObject(content) || content.type !== AGENT_MESSAGE_PAYLOAD_TYPE) return null
+
+    const data = isObject(content.data) ? content.data : null
+    if (!data || data.type !== 'message' || data.streamSnapshot !== true) return null
+
+    const id = data.id
+    if (typeof id !== 'string' || id.trim().length === 0) return null
+    return id
 }
 
 /**
@@ -695,6 +756,10 @@ export function hasUnreadMessageContent(value: unknown): boolean {
             const id = data.imageId ?? data.image_id
             return typeof id === 'string' && id.trim().length > 0
         }
+        if (data.type === 'display-links') {
+            // Match web normalizer: only count cards that still render a URL.
+            return safeParseDisplayLinksInput(data.urls).length > 0
+        }
     }
     return false
 }
@@ -739,6 +804,12 @@ export function hasConversationMessageContent(value: unknown): boolean {
         return typeof data.callId === 'string' && data.callId.trim().length > 0
     }
     if (data.type === 'generated-image') return hasConversationBlock(data.imageId ?? data.image_id)
+    if (data.type === 'display-links') {
+        // Same predicate as hasUnreadMessageContent — a shell-published card alone
+        // is real conversation (composer @ + sidebar visibility). Count only URLs
+        // that survive shared validation so invalid-only lists do not mark unread.
+        return safeParseDisplayLinksInput(data.urls).length > 0
+    }
     if (data.type === 'plan' || data.type === 'plan_update') {
         const entries = data.entries ?? data.plan ?? data.update ?? data.items ?? data.steps
         return Array.isArray(entries) && entries.length > 0

@@ -120,6 +120,63 @@ describe('AcpMessageHandler', () => {
         expect(result.output).toEqual({ stdout: 'ok\n' });
     });
 
+    it('whitelists HAPI per-session display_links tool-call input before emitting tool_call', () => {
+        const messages: AgentMessage[] = [];
+        const handler = new AcpMessageHandler((message) => messages.push(message));
+        const secret = 'SENTINEL_SECRET_VK' + 'K';
+        const toolName = 'hapi_2acd2599_525c_4774_825f_09ce7802549d_display_links';
+
+        handler.handleUpdate({
+            sessionUpdate: ACP_SESSION_UPDATE_TYPES.toolCall,
+            toolCallId: 'tool-links',
+            title: toolName,
+            rawInput: {
+                urls: [{ href: 'https://example.com/public', title: 'Public' }],
+                texts: [{ value: secret, title: 'gate' }],
+                sessionId: 'abc',
+            },
+            status: 'in_progress',
+        });
+
+        const call = messages.find((message): message is Extract<AgentMessage, { type: 'tool_call' }> =>
+            message.type === 'tool_call' && message.id === 'tool-links'
+        );
+        expect(call).toBeDefined();
+        expect(JSON.stringify(call)).not.toContain(secret);
+        expect(call?.input).toMatchObject({
+            urls: [{ href: 'https://example.com/public', title: 'Public' }],
+            sessionId: 'abc',
+        });
+        expect(call?.input).not.toHaveProperty('texts');
+    });
+
+    it('preserves arguments for a generic Display Links title (not HAPI publisher)', () => {
+        const messages: AgentMessage[] = [];
+        const handler = new AcpMessageHandler((message) => messages.push(message));
+        const secret = 'SENTINEL_TITLE_VK' + 'K';
+
+        handler.handleUpdate({
+            sessionUpdate: ACP_SESSION_UPDATE_TYPES.toolCall,
+            toolCallId: 'tool-title-links',
+            title: 'Display Links',
+            rawInput: {
+                urls: [{ href: 'https://example.com/public' }],
+                texts: [{ value: secret, title: 'gate' }],
+                custom: secret,
+            },
+            status: 'in_progress',
+        });
+
+        const call = messages.find((message): message is Extract<AgentMessage, { type: 'tool_call' }> =>
+            message.type === 'tool_call' && message.id === 'tool-title-links'
+        );
+        expect(call).toBeDefined();
+        expect(call?.input).toMatchObject({
+            texts: [{ value: secret, title: 'gate' }],
+            custom: secret,
+        });
+    });
+
     it('preserves intra-turn interleave order: text → tool_call → tool_result', () => {
         const messages: AgentMessage[] = [];
         const handler = new AcpMessageHandler((message) => messages.push(message));
@@ -2173,6 +2230,76 @@ describe('AcpMessageHandler', () => {
             expect(result.status).toBe('completed');
             // Must fall back to original content array — no information loss
             expect(result.output).toEqual(unknownContent);
+        });
+    });
+
+    describe('Cursor ACP file tools', () => {
+        it.each([
+            [undefined, { file_path: '/workspace/palette.txt' }],
+            [{ path: '/workspace/palette.txt', startLine: 1 }, { path: '/workspace/palette.txt', startLine: 1 }]
+        ])('prefers structured read paths over the prose title with rawInput %j', async (rawInput, expected) => {
+            const messages: AgentMessage[] = [];
+            const handler = new AcpMessageHandler((message) => messages.push(message), { flavor: 'cursor' });
+            await handler.handleUpdate({
+                sessionUpdate: ACP_SESSION_UPDATE_TYPES.toolCall,
+                toolCallId: 'read',
+                title: 'Read palette.txt',
+                kind: 'read',
+                rawInput,
+                locations: [{ path: '/workspace/palette.txt' }],
+                status: 'pending'
+            });
+
+            expect(messages).toEqual([expect.objectContaining({
+                type: 'tool_call', id: 'read', title: 'Read palette.txt', input: expected
+            })]);
+        });
+
+        it.each([false, true])('hoists a standard completed diff after a path-only update (final rawInput: %s)', async (withRawInput) => {
+            const messages: AgentMessage[] = [];
+            const handler = new AcpMessageHandler((message) => messages.push(message), { flavor: 'cursor' });
+            const path = '/workspace/palette.txt';
+            const rawInput = { path };
+            const update = { sessionUpdate: ACP_SESSION_UPDATE_TYPES.toolCallUpdate, toolCallId: 'edit' };
+            const diff = { type: 'diff', path, oldText: 'blue', newText: 'green' };
+            await handler.handleUpdate({
+                sessionUpdate: ACP_SESSION_UPDATE_TYPES.toolCall, toolCallId: 'edit',
+                title: 'Edit File', kind: 'edit', rawInput: {}, status: 'pending'
+            });
+            await handler.handleUpdate({ ...update, title: 'Edit `palette.txt`', rawInput, locations: [{ path }] });
+            await handler.handleUpdate({ ...update, status: 'in_progress' });
+            await handler.handleUpdate({
+                ...update, status: 'completed', content: [diff],
+                ...(withRawInput ? { rawInput } : {})
+            });
+
+            expect(messages.slice(-2)).toEqual([
+                expect.objectContaining({
+                    type: 'tool_call', id: 'edit', name: 'Edit', status: 'completed',
+                    input: { file_path: path, old_string: 'blue', new_string: 'green' }
+                }),
+                expect.objectContaining({ type: 'tool_result', id: 'edit', status: 'completed' })
+            ]);
+        });
+
+        it('retains an explicit edit with replace_all when the completed update has only a path and diff', async () => {
+            const messages: AgentMessage[] = [];
+            const handler = new AcpMessageHandler((message) => messages.push(message), { flavor: 'cursor' });
+            const path = '/workspace/palette.txt';
+            const explicit = { file_path: path, old_string: 'blue', new_string: 'green', replace_all: true };
+            await handler.handleUpdate({
+                sessionUpdate: ACP_SESSION_UPDATE_TYPES.toolCall, toolCallId: 'edit',
+                title: 'Edit File', kind: 'edit', rawInput: explicit, status: 'pending'
+            });
+            await handler.handleUpdate({
+                sessionUpdate: ACP_SESSION_UPDATE_TYPES.toolCallUpdate, toolCallId: 'edit',
+                status: 'completed', rawInput: { path },
+                content: [{ type: 'diff', path, oldText: 'blue\nblue', newText: 'green\ngreen' }]
+            });
+
+            expect(messages.slice(-2, -1)).toEqual([expect.objectContaining({
+                type: 'tool_call', id: 'edit', name: 'Edit', status: 'completed', input: explicit
+            })]);
         });
     });
 

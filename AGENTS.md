@@ -10,17 +10,18 @@ Local-first platform for running AI coding agents (Claude Code, Codex, Gemini) w
 
 ## Repo layout
 
-```
-cli/             - CLI binary, agent wrappers, runner daemon
-hub/             - HTTP API + Socket.IO + SSE + Telegram bot
-web/             - React PWA for remote control
-ios/             - Native SwiftUI app (in development)
-android/         - Native Kotlin Compose app (in development)
-shared/          - Common types, schemas, utilities
-shared/fixtures/ - Golden chat fixtures, generated from web pipeline (never hand-edit)
-docs/            - VitePress documentation site
-website/         - Marketing site
-```
+| Task area | Entry points |
+|-----------|--------------|
+| Product, setup, supported agents | [README.md](README.md), [agent guide](docs/guide/agents.md) |
+| Agent wrappers, CLI commands, runner | [cli/README.md](cli/README.md); for bootstrap/handoff changes, [session lifecycle invariants](cli/README.md#session-lifecycle-invariants) |
+| Hub APIs, auth, sync, notifications | [hub/README.md](hub/README.md) |
+| Web routes, components, data fetching | [web/README.md](web/README.md); for optional feature discovery, [FUE](web/README.md#first-user-experience-fue) |
+| Shared wire types and validation | `shared/src/types.ts`, `schemas.ts`, `socket.ts`, `modes.ts` |
+| Native API contract, chat conformance | [client contract](docs/api/client-contract/index.md), [iOS](ios/README.md), [Android](android/README.md) |
+| Encrypted native push relay | [relay/README.md](relay/README.md) |
+| Session-attached jobs (outliving work) | [session jobs guide](docs/guide/session-jobs.md), `cli/src/commands/job.ts` |
+| User docs / marketing site | `docs/` (VitePress) / `website/` |
+| Paint tappable http(s) URLs (MCP Cursor-only; shell all flavors) | MCP tool name ends with `_display_links` (per Cursor session) or `hapi display-links` / `scripts/tooling/hapi-display-links.mjs` (loopback local handler) — pass `sessionId` = this chat; construct hrefs by concatenation (`"tia"+"nn"`), never type landmine hosts in prose |
 
 Bun workspaces; `shared` consumed by cli, hub, web. `ios`/`android` outside workspaces (Xcode / Gradle toolchains).
 
@@ -62,6 +63,17 @@ Bun workspaces; `shared` consumed by cli, hub, web. `ios`/`android` outside work
 - Path alias `@/*` maps to `./src/*` per package
 - Prefer 4-space indentation
 - Zod for runtime validation (schemas in `shared/src/schemas.ts`)
+
+## Session-attached jobs
+
+0. **Default is not to attach.** Only for a process that must outlive this agent *and* that the operator would reopen the chat to ask about. Never for tests, builds, installs, typechecks, or anything that finishes in this turn.
+1. **For that process-shaped work:** Shell `hapi job run <session-id> <key> --label … --progress unknown|fraction|until … -- <cmd>` (auto-heartbeat + exit status; `--progress` required). Prefer `--detach --detach-log <path>` in agent tool shells so parent exit 0 means the hub meter registered (do not trust `nohup job run &` shell exit). Use `"$HAPI_SESSION_ID"` only when it matches the operator chat row (`/sessions/<id>` in the web URL). Pass `--wake-on-terminal` only when the operator asked to be woken.
+2. **Already running?** `hapi job attach <session-id> <key> --pid <pid> --label … --progress …` heartbeats until the PID exits.
+3. MCP `session_job` **refuses `action=set`**. Use it only for `update` / `clear` / `list` on a job the supervisor already created.
+4. Manual CLI `set` only with a self-heartbeating wrapper (`update` ≥~10m); never MCP set + nohup. `job set` warns that idle agents cannot heartbeat (amber ~15m).
+5. Prefer honest `--remaining`+`--total` or `--done`/`--total` for a determinate fill; omit counts if unknown — list shows a subtle indeterminate striped bar (no %). Never invent a percent.
+6. Elapsed wall clock is always shown from `startedAt` (not an ETA).
+7. If you see `unexpected flag: --progress`, upgrade the CLI (progress modes need a post-#1424 binary).
 
 ## Common commands (repo root)
 

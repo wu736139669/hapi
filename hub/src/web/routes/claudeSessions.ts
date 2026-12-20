@@ -174,11 +174,29 @@ function nativeClaudeLocalId(message: StoredMessage, sessionId: string): string 
     return `${importedPrefix(sessionId)}${event.uuid}`
 }
 
+function resolvedClaudeLocalId(
+    sessionId: string,
+    message: ClaudeLocalSessionWithMessages['messages'][number],
+    index: number
+): string {
+    if (message.localId) return message.localId
+    if (message.uuid) return `${importedPrefix(sessionId)}${message.uuid}`
+    return `${importedPrefix(sessionId)}index-${index}`
+}
+
+type ResolvedClaudeMessage = ClaudeLocalSessionWithMessages['messages'][number] & {
+    localId: string
+}
+
 function classifyImportDelta(
     existing: StoredMessage[],
     transcript: ClaudeLocalSessionWithMessages
-): { messages: ClaudeLocalSessionWithMessages['messages']; error?: string } {
-    const sourceIndexByLocalId = new Map(transcript.messages.map((message, index) => [message.localId, index]))
+): { messages: ResolvedClaudeMessage[]; error?: string } {
+    const resolvedMessages: ResolvedClaudeMessage[] = transcript.messages.map((message, index) => ({
+        ...message,
+        localId: resolvedClaudeLocalId(transcript.id, message, index)
+    }))
+    const sourceIndexByLocalId = new Map(resolvedMessages.map((message, index) => [message.localId, index]))
     const storedImported = existing.filter((message) => message.localId?.startsWith(importedPrefix(transcript.id)))
     let priorSourceIndex = -1
     for (const message of storedImported) {
@@ -193,7 +211,7 @@ function classifyImportDelta(
     }
 
     const sourceByLocalId = new Map(
-        transcript.messages.map((message) => [message.localId, truncateOversizedMessageContent(message.content)])
+        resolvedMessages.map((message) => [message.localId, truncateOversizedMessageContent(message.content)])
     )
     const changed = storedImported.find((message) => !isDeepStrictEqual(sourceByLocalId.get(message.localId!), message.content))
     if (changed?.localId) {
@@ -214,7 +232,7 @@ function classifyImportDelta(
         if (sourceIndex !== undefined) observedSourceIndex = Math.max(observedSourceIndex, sourceIndex)
     }
     return {
-        messages: transcript.messages.filter((message, index) => index > observedSourceIndex && !imported.has(message.localId))
+        messages: resolvedMessages.filter((message, index) => index > observedSourceIndex && !imported.has(message.localId))
     }
 }
 
@@ -368,7 +386,12 @@ export function importClaudeSession(options: {
     const appended: StoredMessage[] = []
     try {
         for (const source of delta.messages) {
-            const result = store.messages.addImportedMessage(stored.id, source.content, source.localId, source.createdAt)
+            const result = store.messages.addImportedMessage(
+                stored.id,
+                source.content,
+                source.localId,
+                source.createdAt ?? transcript.modifiedAt
+            )
             if (result.inserted) appended.push(result.message)
         }
     } catch (error) {

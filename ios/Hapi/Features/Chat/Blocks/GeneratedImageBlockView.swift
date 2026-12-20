@@ -1,6 +1,7 @@
 import AVKit
 import Combine
 import HapiProtocol
+import HapiUI
 import QuickLook
 import SwiftUI
 import UIKit
@@ -32,7 +33,8 @@ private struct GeneratedMediaCard: View {
 
     init(block: GeneratedImageBlock, loader: GeneratedMediaLoader?) {
         self.loader = loader
-        _content = State(initialValue: GeneratedMediaPresentation(block: block))
+        let cached = loader?.cachedImage(for: block.imageId)
+        _content = State(initialValue: GeneratedMediaPresentation(block: block, initialImage: cached))
     }
 
     var body: some View {
@@ -337,5 +339,3 @@ private struct GeneratedMediaPreview: UIViewControllerRepresentable {
     }
     func updateUIViewController(_ controller: QLPreviewController, context: Context) {}
 }
-
-/// Minimal full-screen image viewer; keep the existing tap-to-dismiss behavior.

@@ -3,7 +3,7 @@ import { z } from 'zod'
 import { randomUUID } from 'node:crypto'
 import type { CopilotAgentMode } from '@hapi/protocol'
 import type { AgentState, BackgroundTask, CodexCollaborationMode, Metadata, PermissionMode } from '@hapi/protocol/types'
-import { getReasoningStreamId, getToolCallId, isRedundantGoalStatusEventContent } from '@hapi/protocol/messages'
+import { getToolCallId, isRedundantGoalStatusEventContent } from '@hapi/protocol/messages'
 import type { Store, StoredSession } from '../../../store'
 import type { SyncEvent } from '../../../sync/syncEngine'
 import { extractTodoWriteTodosFromMessageContent } from '../../../sync/todos'
@@ -15,6 +15,9 @@ import type { SessionEndReason } from '@hapi/protocol'
 import type { AccessErrorReason, AccessResult } from './types'
 import { getConfiguration } from '../../../configuration'
 import { stripExternalRefsWhenAwarenessDisabled, externalRefsInMetadataValid } from '../../../sync/externalRefsPolicy'
+import { cliMetadataWaitingValid } from '../../../sync/waitingMetadataPolicy'
+
+export { cliMetadataWaitingValid }
 
 function gateExternalRefs(metadata: unknown): unknown {
     let awarenessEnabled = false
@@ -82,6 +85,7 @@ const updateStateSchema = z.object({
 // Hub-only merge/clear/title links. CLI update-metadata must not forge or erase them
 // (same strip/restore as supersededBySessionId — see sessionHandlers.test.ts).
 const HUB_OWNED_METADATA_KEYS = [
+    'codexImportedAt',
     'opencodeRewind',
     'supersededBySessionId',
     'opencodeClearOperation',
@@ -92,7 +96,9 @@ const HUB_OWNED_METADATA_KEYS = [
     'jobsTransferredToSessionId',
     'jobKeyRedirects',
     'promptTitle',
-    'group'
+    'group',
+    'translateInput',
+    'groupLeaderId'
 ] as const
 
 function preserveHubOwnedMetadata(incoming: unknown, current: unknown): unknown {
@@ -129,10 +135,14 @@ export type SessionHandlersDeps = {
     /** Drops the queued-thinking grace so synchronous CLI handlers (e.g. slash
      *  commands) don't leave the spinner stuck for the full grace window. */
     onMessagesConsumed?: (sessionId: string) => void
+    /** Fired on CONFIRMED prompt consumption (#1717). */
+    onPromptDelivered?: (sessionId: string, deliveredAt: number) => void
+    /** #1717: the next turn is maintenance, so it must not clear the footer. */
+    onMaintenanceTurn?: (sessionId: string) => void
 }
 
 export function registerSessionHandlers(socket: CliSocketWithData, deps: SessionHandlersDeps): void {
-    const { store, resolveSessionAccess, emitAccessError, onSessionAlive, onSessionReady, onSessionEnd, onWebappEvent, onBackgroundTasks, onSessionActivity, onAgentProgress, onSweepImmediateQueued, onMessagesConsumed } = deps
+    const { store, resolveSessionAccess, emitAccessError, onSessionAlive, onSessionReady, onSessionEnd, onWebappEvent, onBackgroundTasks, onSessionActivity, onAgentProgress, onSweepImmediateQueued, onMessagesConsumed, onPromptDelivered, onMaintenanceTurn } = deps
 
     socket.on('codex-history-sync', (data, ack) => {
         if (typeof ack !== 'function') return
@@ -221,7 +231,7 @@ export function registerSessionHandlers(socket: CliSocketWithData, deps: Session
         const callId = getToolCallId(content)
         const stored = callId !== null && !wasStored
             ? store.messages.upsertToolCallMessage(sid, content, callId, localId, createdAt)
-            : { message: store.messages.addMessage(sid, content, localId, undefined, createdAt), updated: false }
+            : store.messages.addMessageSweepingLiveSnapshots(sid, content, localId, undefined, createdAt)
         let message = stored.message
         if (callId === null && localId && createdAt !== undefined) {
             // Native backfill may arrive after its latest tail preview. Keep
@@ -251,15 +261,14 @@ export function registerSessionHandlers(socket: CliSocketWithData, deps: Session
 
         // A reasoning stream arrives as a series of growing snapshots under one
         // stable id, so a stream should cost one row rather than one per
-        // interval. Retire the earlier snapshots only once their replacement is
-        // stored: these are separate transactions, and clearing first would let
-        // a crash in between take the whole stream. Only rows marked live are
-        // eligible, so the settled message that closes a stream survives and
-        // also sweeps up its own leftovers.
-        const reasoningStreamId = getReasoningStreamId(content)
-        if (reasoningStreamId) {
-            store.messages.deleteLiveReasoningSnapshots(sid, reasoningStreamId, msg.id)
-        }
+        // interval. The addMessageSweepingLiveSnapshots call above already
+        // retired the earlier live snapshots of the incoming message's own
+        // reasoning/text streams in the same transaction (INSERT first, then
+        // DELETE — a crash rolls back both, so the stream never loses its
+        // newest row). Tool-call content never carries a stream id, so the
+        // upsert branch needs no sweep. Only rows marked live are eligible;
+        // the settled message that closes a stream survives and also sweeps
+        // up its own leftovers.
 
         // tiann/hapi#1820: every stored message proves the agent is doing
         // something, so it refreshes the keepalive-idle clock. Only human
@@ -341,6 +350,10 @@ export function registerSessionHandlers(socket: CliSocketWithData, deps: Session
                 localId: msg.localId,
                 content: msg.content,
                 createdAt: msg.createdAt,
+                // Hub arrival must survive the hop into ingestion: without it
+                // the footer falls back to the runner's clock and a slow-clock
+                // agent's genuine blocker is rejected (#1717).
+                receivedAt: msg.receivedAt,
                 invokedAt: msg.invokedAt,
                 ...(msg.contentRevision ? { contentRevision: msg.contentRevision } : {})
             }
@@ -350,9 +363,11 @@ export function registerSessionHandlers(socket: CliSocketWithData, deps: Session
     })
 
     const handleUpdateMetadata: UpdateMetadataHandler = (data, cb) => {
+        // The acknowledgement is the client's to send; one that leaves it out must not take the hub down.
+        const reply = typeof cb === 'function' ? cb : () => {}
         const parsed = updateMetadataSchema.safeParse(data)
         if (!parsed.success) {
-            cb({ result: 'error' })
+            reply({ result: 'error' })
             return
         }
 
@@ -363,13 +378,17 @@ export function registerSessionHandlers(socket: CliSocketWithData, deps: Session
         // resurrect a concurrently-cleared one in this very write.
         const sessionAccess = resolveSessionAccess(sid, { fresh: true })
         if (!sessionAccess.ok) {
-            cb({ result: 'error', reason: sessionAccess.reason })
+            reply({ result: 'error', reason: sessionAccess.reason })
             return
         }
 
         const gatedMetadata = gateExternalRefs(metadata)
         if (!externalRefsInMetadataValid(gatedMetadata)) {
-            cb({ result: 'error' })
+            reply({ result: 'error' })
+            return
+        }
+        if (!cliMetadataWaitingValid(gatedMetadata)) {
+            reply({ result: 'error' })
             return
         }
 
@@ -380,11 +399,11 @@ export function registerSessionHandlers(socket: CliSocketWithData, deps: Session
             sessionAccess.value.namespace
         )
         if (result.result === 'success') {
-            cb({ result: 'success', version: result.version, metadata: result.value })
+            reply({ result: 'success', version: result.version, metadata: result.value })
         } else if (result.result === 'version-mismatch') {
-            cb({ result: 'version-mismatch', version: result.version, metadata: result.value })
+            reply({ result: 'version-mismatch', version: result.version, metadata: result.value })
         } else {
-            cb({ result: 'error' })
+            reply({ result: 'error' })
         }
 
         if (result.result === 'success') {
@@ -426,16 +445,18 @@ export function registerSessionHandlers(socket: CliSocketWithData, deps: Session
     socket.on('update-metadata', handleUpdateMetadata)
 
     const handleUpdateState: UpdateStateHandler = (data, cb) => {
+        // The acknowledgement is the client's to send; one that leaves it out must not take the hub down.
+        const reply = typeof cb === 'function' ? cb : () => {}
         const parsed = updateStateSchema.safeParse(data)
         if (!parsed.success) {
-            cb({ result: 'error' })
+            reply({ result: 'error' })
             return
         }
 
         const { sid, agentState, expectedVersion } = parsed.data
         const sessionAccess = resolveSessionAccess(sid)
         if (!sessionAccess.ok) {
-            cb({ result: 'error', reason: sessionAccess.reason })
+            reply({ result: 'error', reason: sessionAccess.reason })
             return
         }
 
@@ -446,11 +467,11 @@ export function registerSessionHandlers(socket: CliSocketWithData, deps: Session
             sessionAccess.value.namespace
         )
         if (result.result === 'success') {
-            cb({ result: 'success', version: result.version, agentState: result.value })
+            reply({ result: 'success', version: result.version, agentState: result.value })
         } else if (result.result === 'version-mismatch') {
-            cb({ result: 'version-mismatch', version: result.version, agentState: result.value })
+            reply({ result: 'version-mismatch', version: result.version, agentState: result.value })
         } else {
-            cb({ result: 'error' })
+            reply({ result: 'error' })
         }
 
         if (result.result === 'success') {
@@ -509,6 +530,7 @@ export function registerSessionHandlers(socket: CliSocketWithData, deps: Session
         localIds: string[]
         clearQueuedThinkingGrace?: boolean
         steered?: boolean
+        maintenance?: boolean
     }) => {
         if (!data || typeof data.sid !== 'string' || !Array.isArray(data.localIds)) {
             return
@@ -524,13 +546,26 @@ export function registerSessionHandlers(socket: CliSocketWithData, deps: Session
         }
         const invokedAt = Date.now()
         let sessionUpdatedAt: number
+        // Only rows that were still uninvoked count as newly delivered. A
+        // replayed acknowledgement after the turn already finished blocked,
+        // and one naming unknown local ids, consume nothing — clearing on
+        // those erased a blocker the agent genuinely reported (#1717).
+        let newlyDelivered = false
         try {
-            sessionUpdatedAt = store.recordMessagesConsumed(
+            const consumedResult = store.recordMessagesConsumed(
                 data.sid,
                 localIds,
                 invokedAt,
-                sessionAccess.value.namespace
+                sessionAccess.value.namespace,
+                // Persist the disposition, not just the live decision below:
+                // the backfill, rewind and merge paths re-derive "was this
+                // answered?" from the transcript long afterwards, and
+                // `invoked_at` alone reads a locally handled command as an
+                // answer the agent never received (#1717).
+                { agentDelivered: data.clearQueuedThinkingGrace !== true && data.maintenance !== true }
             )
+            sessionUpdatedAt = consumedResult.updatedAt
+            newlyDelivered = consumedResult.consumed > 0
         } catch (err) {
             console.error('recordMessagesConsumed failed', err)
             return
@@ -540,6 +575,48 @@ export function registerSessionHandlers(socket: CliSocketWithData, deps: Session
             onSessionActivity?.(data.sid, sessionUpdatedAt)
         } catch (err) {
             console.error('onSessionActivity failed', err)
+        }
+
+        // #1717: the blocker clears when the agent actually RECEIVES the
+        // prompt, not when the hub optimistically queues it. Clearing at
+        // queue time erased a footer on an idempotent retry of an
+        // already-consumed message (no new turn started), and on a prompt
+        // cancelled before it was ever delivered.
+        //
+        // `clearQueuedThinkingGrace` is the CLI saying it consumed the row
+        // synchronously and no agent turn will follow: a slash command it
+        // handled itself (Copilot `/model`, Pi `/stats`), a message it rejected
+        // or aborted, or a steer that failed. The operator typed something, so
+        // the row counts as consumed — but the agent never saw it, so whatever
+        // it was waiting on is still unanswered. A successful steer reaches the
+        // agent and reports `steered` instead, so it still clears.
+        //
+        // `maintenance` is the same statement on a separate axis: OpenCode
+        // acknowledges /compact when it DEQUEUES the command, before
+        // compaction starts, so that consumed a command rather than delivering
+        // a prompt. It cannot reuse `clearQueuedThinkingGrace`, because
+        // /compact must KEEP that grace for the prompts queued behind it — so
+        // without its own flag the hub cleared an unanswered blocker, and a
+        // cancellation during setup consumed no rows, leaving it gone.
+        if (data.maintenance === true) {
+            // The thinking start that follows must not delete the footer:
+            // OpenCode sends thinking=true before compaction begins, and that
+            // keepalive was erasing a blocker nothing had answered (#1717).
+            try {
+                onMaintenanceTurn?.(data.sid)
+            } catch (err) {
+                console.error('onMaintenanceTurn failed', err)
+            }
+        }
+
+        if (newlyDelivered
+            && data.clearQueuedThinkingGrace !== true
+            && data.maintenance !== true) {
+            try {
+                onPromptDelivered?.(data.sid, invokedAt)
+            } catch (err) {
+                console.error('onPromptDelivered failed', err)
+            }
         }
 
         // Only drop the queued-thinking grace when the CLI explicitly opts in

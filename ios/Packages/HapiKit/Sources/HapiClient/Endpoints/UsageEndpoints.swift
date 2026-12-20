@@ -1,7 +1,7 @@
 import Foundation
 import HapiProtocol
 
-/// Owner-only dashboard endpoints (A-M4d). Both answer `403` unless the JWT
+/// Owner-only dashboard endpoints (A-M4d). These answer `403` unless the JWT
 /// namespace is `default`
 /// (`docs/api/client-contract/rest.md#usage--storage-owner-only`).
 extension APIClient {
@@ -23,18 +23,15 @@ extension APIClient {
         return try await request(.get, "/api/usage/summary", query: query)
     }
 
-    /// `GET /api/usage/quotas?refresh=1` — CLI account quotas across online machines.
-    public func usageQuotas(refresh: Bool = false) async throws -> UsageQuotasResponse {
-        var query: [URLQueryItem] = []
-        if refresh {
-            query.append(URLQueryItem(name: "refresh", value: "1"))
-        }
-        return try await request(.get, "/api/usage/quotas", query: query)
-    }
-
     /// `GET /api/usage/sessions/:sessionId` — cumulative token totals for one session.
     public func sessionUsage(sessionId: String) async throws -> SessionUsageResponse {
         try await request(.get, "/api/usage/sessions/\(encodePathComponent(sessionId))")
+    }
+
+    /// `GET /api/usage/quotas?refresh=1` — CLI account quotas across online machines.
+    /// Bypass the runner quota cache only for an explicit refresh.
+    public func usageQuotas(refresh: Bool = false) async throws -> UsageQuotasResponse {
+        try await request(.get, "/api/usage/quotas", query: refresh ? [URLQueryItem(name: "refresh", value: "1")] : [])
     }
 
     /// `GET /api/storage/sqlite` — hub db/wal/shm file sizes.

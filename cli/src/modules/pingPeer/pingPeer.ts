@@ -447,7 +447,8 @@ async function sendMessage(
     message: string,
     localId: string,
     http: AxiosInstance,
-    deliveryMode: MessageDeliveryMode,
+    /** `default` lets the Hub apply its follow-up default; an older Hub rejects it. */
+    deliveryMode: MessageDeliveryMode | 'default',
     autoSteerFallback = false,
     onProgress?: (message: string) => void
 ): Promise<{ delivery: PingPeerResult['delivery']; steerNote?: string }> {
@@ -459,7 +460,7 @@ async function sendMessage(
         // running. Keep a durable localId so the hub leaves invoked_at NULL
         // until the CLI actually dispatches the queued item and acknowledges
         // it via messages-consumed.
-        { text: message, localId },
+        deliveryMode === 'default' ? { text: message, localId, deliveryMode } : { text: message, localId },
         {
             headers: authHeaders(jwt),
             timeout: 30_000,
@@ -473,7 +474,7 @@ async function sendMessage(
     if (response.status >= 200 && response.status < 300 && response.data?.ok === true) {
         // HTTP success means hub-accepted, not proof the row is still queued:
         // the recipient runtime's consumption ACK may race this response.
-        if (deliveryMode === 'queue') return { delivery: 'accepted' }
+        if (deliveryMode !== 'steer') return { delivery: 'accepted' }
         let hubRejection: string | null = null
         try {
             const steer = await http.post(
@@ -1320,7 +1321,9 @@ export async function forwardPeerReply(options: ForwardPeerReplyOptions): Promis
     for (let attempt = 1; ; attempt++) {
         try {
             const jwt = await exchangeJwt(apiUrl, accessToken, http)
-            await sendMessage(apiUrl, jwt, options.callerSessionId, text, localId, http, 'queue')
+            // A busy caller gets the reply the way the Hub delivers the user's own follow-ups.
+            // A retry queues: it also covers a Hub that predates `default`.
+            await sendMessage(apiUrl, jwt, options.callerSessionId, text, localId, http, attempt === 1 ? 'default' : 'queue')
             return
         } catch (error) {
             if (attempt >= SEND_ATTEMPTS) throw error

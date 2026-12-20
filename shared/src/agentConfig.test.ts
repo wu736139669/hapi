@@ -2,8 +2,7 @@ import { describe, expect, test } from 'bun:test'
 import {
     AgentConfigDescriptorSchema,
     getAgentConfigDescriptor,
-    getBuiltinAgentConfigDescriptors,
-    resolveHapiYoloPermissionMode
+    getBuiltinAgentConfigDescriptors
 } from './agentConfig'
 
 describe('agent config descriptors', () => {
@@ -35,12 +34,17 @@ describe('agent config descriptors', () => {
     test('exposes DSH model and permission controls through the Web runtime', () => {
         const descriptor = getAgentConfigDescriptor('dsh')
         expect(descriptor.fields).toContainEqual(expect.objectContaining({
+            id: 'model',
+            section: 'model',
+            kind: 'select',
+            optionSource: 'machine'
+        }))
+        expect(descriptor.fields).toContainEqual(expect.objectContaining({
             id: 'permission',
             section: 'permission',
             kind: 'select',
             optionSource: 'static'
         }))
-        expect(resolveHapiYoloPermissionMode('dsh')).toBe('yolo')
     })
 
     test('reports Pi permission as managed rather than pretending YOLO applies', () => {
@@ -61,16 +65,6 @@ describe('agent config descriptors', () => {
             optionSource: 'static',
             availability: 'both'
         }))
-        expect(resolveHapiYoloPermissionMode('pi')).toBeNull()
-    })
-
-    test('maps HAPI YOLO to each supported agent native permission mode', () => {
-        expect(resolveHapiYoloPermissionMode('claude')).toBe('bypassPermissions')
-        expect(resolveHapiYoloPermissionMode('grok')).toBe('bypassPermissions')
-        expect(resolveHapiYoloPermissionMode('codex')).toBe('yolo')
-        expect(resolveHapiYoloPermissionMode('cursor')).toBe('yolo')
-        expect(resolveHapiYoloPermissionMode('opencode')).toBe('yolo')
-        expect(resolveHapiYoloPermissionMode('kimi')).toBe('yolo')
     })
 
     test('validates descriptors received from a runner', () => {
@@ -86,12 +80,11 @@ describe('agent config descriptors', () => {
         }).success).toBe(true)
     })
 
-    test('every builtin descriptor validates and carries a permission field', () => {
+    test('every builtin descriptor validates', () => {
         const descriptors = getBuiltinAgentConfigDescriptors()
         expect(descriptors.length).toBeGreaterThan(0)
         for (const descriptor of descriptors) {
             expect(AgentConfigDescriptorSchema.safeParse(descriptor).success).toBe(true)
-            expect(descriptor.fields.some((field) => field.id === 'permission')).toBe(true)
         }
     })
 })

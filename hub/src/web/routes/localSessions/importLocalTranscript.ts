@@ -100,6 +100,10 @@ function buildImportMetadata(options: {
         machineId: machine.id,
         flavor: source.flavor
     }
+    if (source.importTimestampKey) {
+        const importedAt = existing[source.importTimestampKey]
+        metadata[source.importTimestampKey] = typeof importedAt === 'number' ? importedAt : Date.now()
+    }
     // The primary native id follows the transcript only when the session does
     // not carry one yet: Codex fork provenance renames the primary id while
     // keeping the alias, and a re-sync must preserve it. A rotated Claude id
@@ -162,6 +166,7 @@ function emitImportedMessages(engine: SyncEngine, sessionId: string, messages: S
                 localId: message.localId,
                 content: message.content,
                 createdAt: message.createdAt,
+                receivedAt: message.receivedAt,
                 invokedAt: message.invokedAt
             }
         })
@@ -314,6 +319,13 @@ export function runLocalImportSync(options: {
                         sessionId: transcript.id,
                         error: { code: 'session_active', message: result.message }
                     }, 'failed')
+                }
+                if (result.status === 'transcript_diverged') {
+                    return finishErrorState({
+                        sessionId: transcript.id,
+                        hapiSessionId: result.targetSessionId,
+                        error: { code: 'transcript_diverged', message: result.message }
+                    }, 'diverged')
                 }
                 if (result.targetSessionId) {
                     const resolved = store.sessions.getSessionByNamespace(result.targetSessionId, namespace)
@@ -475,6 +487,9 @@ export function runLocalImportSync(options: {
             const activityAt = committed.appended.at(-1)?.createdAt ?? transcript.modifiedAt
             engine.recordSessionActivity(hapiSessionId, activityAt)
             emitImportedMessages(engine, hapiSessionId, committed.appended)
+            // Live ingestion stamped a footer per imported row; only the
+            // transcript as a whole can say whether it is still unanswered.
+            engine.reconcileNotifySignalAfterImport(hapiSessionId)
             engine.handleRealtimeEvent({ type: 'session-updated', sessionId: hapiSessionId })
             return outcome
         } catch (error) {

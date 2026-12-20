@@ -309,6 +309,87 @@ describe('position pagination and structural epochs', () => {
         expect(store.messages.getMessageEpoch(target.id)).toBe(1)
     })
 
+    it('rolls back a failed nested merge without aborting the outer transaction', () => {
+        const store = makeStore()
+        const source = makeSession(store, 'nested-merge-source')
+        const target = makeSession(store, 'nested-merge-target')
+        const sourceMessage = store.messages.addMessage(source.id, {
+            role: 'user',
+            content: { type: 'text', text: 'source' }
+        })
+        const targetMessage = store.messages.addMessage(target.id, {
+            role: 'user',
+            content: { type: 'text', text: 'target' }
+        })
+        failMessageContentSearchIndex(store)
+
+        store.runInTransaction(() => {
+            expect(() => store.messages.mergeSessionMessages(source.id, target.id))
+                .toThrow('forced message content search index failure')
+            const outerWrite = store.scratchlist.create(target.id, 'outer write', { entryId: 'outer-write' })
+            expect(outerWrite.outcome).toBe('created')
+        })
+
+        expect(store.messages.getAllMessages(source.id).map((message) => message.id)).toEqual([sourceMessage.id])
+        expect(store.messages.getAllMessages(target.id).map((message) => message.id)).toEqual([targetMessage.id])
+        expect(store.scratchlist.get(target.id, 'outer-write')?.text).toBe('outer write')
+    })
+
+    it('marks a previously-queued collision row as not agent-delivered, but preserves an already-invoked one (#1717 cold-review round 36)', () => {
+        // Force-invoking a local_id collision's older copy is purely to
+        // unstick the floating bar — nothing was ever actually handed to
+        // the agent for a row that was still queued. Without
+        // agent_delivered = 0, the synthesized invoked_at still passes
+        // isDeliveredOperatorReply and can stand in for a reply nothing
+        // ever actually sent. An already-invoked row's real delivery
+        // state is genuine evidence and must survive untouched.
+        const store = makeStore()
+        const queuedSource = makeSession(store, 'collision-queued-source')
+        const queuedTarget = makeSession(store, 'collision-queued-target')
+        store.messages.addMessage(queuedSource.id, { text: 'queued' }, 'dup-queued')
+        store.messages.addMessage(queuedTarget.id, { text: 'queued' }, 'dup-queued')
+
+        store.messages.mergeSessionMessages(queuedSource.id, queuedTarget.id)
+        const queuedRow = store.messages.getAllMessages(queuedTarget.id)
+            .find((message) => message.localId === null)
+        expect(queuedRow?.invokedAt).not.toBeNull()
+        expect(queuedRow?.agentDelivered).toBe(0)
+
+        const invokedSource = makeSession(store, 'collision-invoked-source')
+        const invokedTarget = makeSession(store, 'collision-invoked-target')
+        store.messages.addMessage(invokedSource.id, { text: 'already invoked' }, 'dup-invoked')
+        store.messages.markMessagesInvoked(invokedSource.id, ['dup-invoked'], Date.now())
+        store.messages.addMessage(invokedTarget.id, { text: 'already invoked' }, 'dup-invoked')
+
+        store.messages.mergeSessionMessages(invokedSource.id, invokedTarget.id)
+        const invokedRow = store.messages.getAllMessages(invokedTarget.id)
+            .find((message) => message.localId === null)
+        expect(invokedRow?.agentDelivered).toBe(1)
+    })
+
+    it('getMessagesPage reads a bounded, ordered slice that chains to cover the whole transcript (#1717 cold-review round 36)', () => {
+        const store = makeStore()
+        const session = makeSession(store, 'paged-transcript')
+        for (let i = 0; i < 25; i++) {
+            store.messages.addMessage(session.id, { text: `m${i}` }, `paged-${i}`)
+        }
+
+        const firstPage = store.messages.getMessagesPage(session.id, 0, 10)
+        expect(firstPage.map((m) => m.localId)).toEqual(
+            Array.from({ length: 10 }, (_, i) => `paged-${i}`)
+        )
+
+        const lastSeqInFirstPage = firstPage.at(-1)!.seq
+        const secondPage = store.messages.getMessagesPage(session.id, lastSeqInFirstPage, 10)
+        expect(secondPage.map((m) => m.localId)).toEqual(
+            Array.from({ length: 10 }, (_, i) => `paged-${i + 10}`)
+        )
+
+        const lastSeqInSecondPage = secondPage.at(-1)!.seq
+        const thirdPage = store.messages.getMessagesPage(session.id, lastSeqInSecondPage, 10)
+        expect(thirdPage.map((m) => m.localId)).toEqual(['paged-20', 'paged-21', 'paged-22', 'paged-23', 'paged-24'])
+    })
+
     it('clamps future client timestamps to hub receive time', () => {
         const store = makeStore()
         const session = makeSession(store, 'future-client-clock')
@@ -1204,5 +1285,126 @@ describe('tool-call upsert', () => {
         expect(rows[0]!.id).toBe(update.message.id)
         expect(toolCallDataOf(rows[1]!).callId).toBe('call-2')
         store.close()
+    })
+})
+
+describe('text snapshot sweep', () => {
+    function textMessage(streamId: string, text: string, live: boolean) {
+        return {
+            role: 'agent',
+            content: {
+                type: AGENT_MESSAGE_PAYLOAD_TYPE,
+                data: {
+                    type: 'message',
+                    message: text,
+                    id: streamId,
+                    streamSnapshot: true,
+                    ...(live ? { live: true } : {})
+                }
+            }
+        }
+    }
+
+    function textBodies(store: Store, sessionId: string): string[] {
+        return store.messages.getAllMessages(sessionId)
+            .map((message) => message.content as { content: { data: { type: string; message?: string } } })
+            .filter((content) => content.content.data.type === 'message')
+            .map((content) => content.content.data.message as string)
+    }
+
+    it('collapses a live text stream into its newest row via the combined store call', () => {
+        const store = makeStore()
+        const session = makeSession(store, 'text-snapshot-collapse')
+
+        // The handler walks a stream exactly like this: every stream message
+        // is stored and sweeps its own predecessors in one transaction.
+        for (const text of ['an', 'answ', 'answer i', 'answer in progress']) {
+            store.messages.addMessageSweepingLiveSnapshots(session.id, textMessage('stream-1', text, true))
+        }
+        store.messages.addMessageSweepingLiveSnapshots(session.id, textMessage('stream-1', 'answer in progress, done', false))
+
+        expect(textBodies(store, session.id)).toEqual(['answer in progress, done'])
+    })
+
+    it('keeps the settled boundary message and never treats it as live', () => {
+        const store = makeStore()
+        const session = makeSession(store, 'text-snapshot-settled-kept')
+
+        store.messages.addMessage(session.id, textMessage('stream-1', 'partial', true))
+        const removed = store.messages.deleteLiveTextSnapshots(session.id, 'stream-1')
+
+        expect(removed).toBe(1)
+        // The settled shape (streamSnapshot without live) must never match.
+        store.messages.addMessage(session.id, textMessage('stream-1', 'final', false))
+        expect(store.messages.deleteLiveTextSnapshots(session.id, 'stream-1')).toBe(0)
+        expect(textBodies(store, session.id)).toEqual(['final'])
+    })
+
+    it('sweeps only rows of the same stream id and session', () => {
+        const store = makeStore()
+        const session = makeSession(store, 'text-snapshot-scope')
+        const other = makeSession(store, 'text-snapshot-other')
+
+        store.messages.addMessage(session.id, textMessage('stream-1', 'first', true))
+        store.messages.addMessage(session.id, textMessage('stream-2', 'second', true))
+        store.messages.addMessage(other.id, textMessage('stream-1', 'theirs', true))
+
+        const kept = store.messages.addMessageSweepingLiveSnapshots(session.id, textMessage('stream-2', 'second more', true))
+
+        expect(kept.sweptSnapshots).toBe(1)
+        expect(textBodies(store, session.id)).toEqual(['first', 'second more'])
+        expect(textBodies(store, other.id)).toEqual(['theirs'])
+    })
+
+    it('never lets a stream pass through zero rows', () => {
+        const store = makeStore()
+        const session = makeSession(store, 'text-snapshot-never-empty')
+
+        let expectedSwept = 0
+        for (const text of ['a', 'ab', 'abc']) {
+            const stored = store.messages.addMessageSweepingLiveSnapshots(session.id, textMessage('stream-1', text, true))
+            // The first snapshot has no predecessor; every later one retires
+            // exactly its predecessor while keeping the stream non-empty.
+            expect(stored.sweptSnapshots).toBe(expectedSwept)
+            expectedSwept = 1
+            expect(textBodies(store, session.id)).toEqual([text])
+        }
+    })
+
+    it('leaves plain id-less text messages alone', () => {
+        const store = makeStore()
+        const session = makeSession(store, 'text-snapshot-plain')
+
+        const first = store.messages.addMessageSweepingLiveSnapshots(session.id, {
+            role: 'agent',
+            content: { type: AGENT_MESSAGE_PAYLOAD_TYPE, data: { type: 'message', message: 'old plain' } }
+        })
+        const second = store.messages.addMessageSweepingLiveSnapshots(session.id, {
+            role: 'agent',
+            content: { type: AGENT_MESSAGE_PAYLOAD_TYPE, data: { type: 'message', message: 'new plain' } }
+        })
+
+        expect(first.sweptSnapshots).toBe(0)
+        expect(second.sweptSnapshots).toBe(0)
+        expect(textBodies(store, session.id)).toEqual(['old plain', 'new plain'])
+    })
+
+    it('retires live reasoning snapshots of the same content in the same transaction', () => {
+        const store = makeStore()
+        const session = makeSession(store, 'sweep-mixed-streams')
+
+        // Sanity that the combined call still sweeps reasoning streams, which
+        // previously ran as a second transaction after addMessage.
+        const reasoning = { role: 'agent', content: { type: AGENT_MESSAGE_PAYLOAD_TYPE, data: { type: 'reasoning', message: 'th', id: 'r-1', live: true } } }
+        store.messages.addMessageSweepingLiveSnapshots(session.id, reasoning)
+        const settled = store.messages.addMessageSweepingLiveSnapshots(session.id, {
+            role: 'agent',
+            content: { type: AGENT_MESSAGE_PAYLOAD_TYPE, data: { type: 'reasoning', message: 'thinking', id: 'r-1' } }
+        })
+
+        expect(settled.sweptSnapshots).toBe(1)
+        const rows = store.messages.getAllMessages(session.id)
+        expect(rows).toHaveLength(1)
+        expect((rows[0]!.content as { content: { data: { message: string } } }).content.data.message).toBe('thinking')
     })
 })

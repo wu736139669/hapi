@@ -11,6 +11,7 @@ import { registerLocalHandoffHandler } from '@/agent/localHandoff';
 import { createModeChangeHandler, createRunnerLifecycle, setControlledByUser } from '@/agent/runnerLifecycle';
 import { isPermissionModeAllowedForFlavor } from '@hapi/protocol';
 import { PermissionModeSchema } from '@hapi/protocol/schemas';
+import { startDisplayLinksLoopback } from '@/claude/utils/startHappyServer';
 import { formatMessageWithAttachments } from '@/utils/attachmentFormatter';
 import { getInvokedCwd } from '@/utils/invokedCwd';
 import { resolveKimiRuntimeConfig } from './utils/config';
@@ -70,6 +71,9 @@ export async function runKimi(opts: {
 
     setControlledByUser(session, startingMode);
 
+    // Session-scoped shell endpoint (local Kimi has no HappyServer bridge).
+    const displayLinksLoopback = await startDisplayLinksLoopback(session);
+
     const messageQueue = new MessageQueue2<KimiMode>((mode) => hashObject({
         permissionMode: mode.permissionMode,
         model: mode.model,
@@ -82,10 +86,15 @@ export async function runKimi(opts: {
     let resolvedModel = sessionModel ?? machineDefault;
     let sessionEffort: string | null = opts.effort ?? null;
 
+    let shuttingDown = false;
     const lifecycle = createRunnerLifecycle({
         session,
         logTag: 'kimi',
-        stopKeepAlive: () => sessionWrapperRef.current?.stopKeepAlive()
+        stopKeepAlive: () => sessionWrapperRef.current?.stopKeepAlive(),
+        onBeforeClose: () => {
+            shuttingDown = true;
+            return sessionWrapperRef.current?.kill().catch((error) => logger.debug('[kimi] Launcher kill failed', error));
+        }
     });
 
     lifecycle.registerProcessHandlers();
@@ -198,12 +207,13 @@ export async function runKimi(opts: {
         lifecycle.markCrash(error);
         logger.debug('[kimi] Loop error:', error);
     } finally {
+        displayLinksLoopback?.stop();
         const localFailure = sessionWrapperRef.current?.localLaunchFailure;
         if (localFailure?.exitReason === 'exit') {
             lifecycle.setExitCode(1);
             lifecycle.setArchiveReason(`Local launch failed: ${localFailure.message.slice(0, 200)}`);
             lifecycle.setSessionEndReason('error');
-        } else if (!crashed) {
+        } else if (!crashed && !shuttingDown) {
             lifecycle.setSessionEndReason('completed');
         }
         await lifecycle.cleanupAndExit();

@@ -1,9 +1,10 @@
 import { useCallback, useDeferredValue, useEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import type { ApiClient } from '@/api/client'
+import { apiErrorMessage } from '@/api/client'
 import type { ClaudeLocalSessionSummary, CodexDuplicateSessionGroup, CodexLocalSessionSummary, DshLocalSessionSummary, Machine, OpencodeLocalSessionSummary, PiLocalSessionSummary } from '@/types/api'
-import { CREATABLE_AGENT_FLAVORS, resolveHapiYoloPermissionMode, getAgyModelChoices, splitAgyModelSelection, claudeCatalogIncludesModel, getClaudeEffortLevelsForModel, resolveClaudeEffortForModel } from '@hapi/protocol'
-import type { AgentAvailabilityEntry, CodexCollaborationMode, GrokPermissionMode, PermissionMode, CopilotAgentMode } from '@hapi/protocol'
+import { CREATABLE_AGENT_FLAVORS, usesNativePermissionSelect, usesSharedPermissionModeState, getEffortRequestWireField, isEffortLaunchGatedBySelectedModel, getAgyModelChoices, splitAgyModelSelection, claudeCatalogIncludesModel, getClaudeEffortLevelsForModel, resolveClaudeEffortForModel } from '@hapi/protocol'
+import type { AgentAvailabilityEntry, CodexCollaborationMode, PermissionModeOf, Flavors, PermissionMode, CopilotAgentMode } from '@hapi/protocol'
 import { codexModelAdvertisesFastTier } from '@/components/AssistantChat/codexFastMode'
 import { usePlatform } from '@/hooks/usePlatform'
 import { useMachinePathsExists } from '@/hooks/useMachinePathsExists'
@@ -58,6 +59,7 @@ import { CodexImportActions } from './CodexImportActions'
 import { PiImportActions } from './PiImportActions'
 import { DshImportActions } from './DshImportActions'
 import { OpencodeImportActions } from './OpencodeImportActions'
+import { CursorImportActions } from './CursorImportActions'
 import { clearBatchImportedCodexSelection, resolveCodexImportRedirectSessionId } from './codexImportMerge'
 import { AgyModelSelector } from './AgyModelSelector'
 import { DirectorySection } from './DirectorySection'
@@ -77,7 +79,6 @@ import {
     loadPreferredAgent,
     loadPreferredLaunchSettings,
     loadPreferredYoloMode,
-    hasSavedPreferredYoloMode,
     resolvePreferredLaunchSettings,
     savePreferredAgent,
     savePreferredLaunchSettings,
@@ -88,12 +89,14 @@ import {
 import { resolvePermissionModeForFlavor } from '@hapi/protocol/peerSpawnDefaults'
 import { SessionTypeSelector } from './SessionTypeSelector'
 import { PermissionField } from './PermissionField'
-import { usesNativePermissionSelect, usesSharedPermissionModeState, LEGACY_YOLO_BRIDGE_AGENTS } from '@/lib/codexFamilyPermissionAgents'
 import { CodexSessionSyncDialog } from '@/components/CodexSessionSyncDialog'
 import { ClaudeSessionImportDialog } from '@/components/ClaudeSessionImportDialog'
 import { PiSessionImportDialog } from '@/components/PiSessionImportDialog'
 import { DshSessionImportDialog } from '@/components/DshSessionImportDialog'
 import { OpencodeSessionImportDialog } from '@/components/OpencodeSessionImportDialog'
+import { CursorSessionImportDialog } from '@/components/CursorSessionImportDialog'
+import { useLocalSessionImport } from '@/hooks/useLocalSessionImport'
+import type { LocalSessionImportApi, LocalSessionListItem } from '@/lib/localSessionImport'
 import { ConfirmDialog } from '@/components/ui/ConfirmDialog'
 import { formatRunnerSpawnError } from '../../utils/formatRunnerSpawnError'
 import { markCodexSessionsImported } from '@/lib/codexImportedSessions'
@@ -162,17 +165,6 @@ export function NewSession(props: {
     const [suppressSuggestions, setSuppressSuggestions] = useState(false)
     const [isDirectoryFocused, setIsDirectoryFocused] = useState(false)
     const [agent, setAgent] = useState<AgentType>(loadPreferredAgent)
-    // Snapshot a saved HAPI YOLO toggle for bridge flavors (incl. Cursor after
-    // native-select move). null = no sticky key; true/false = migrate into native mode.
-    const [legacyYoloBridge] = useState(() => {
-        if (!hasSavedPreferredYoloMode()) {
-            return null
-        }
-        return {
-            agent: loadPreferredAgent(),
-            enabled: loadPreferredYoloMode()
-        }
-    })
     const [model, setModel] = useState('auto')
     const editedPermissionRef = useRef(false)
     const editedAgentRef = useRef(false)
@@ -182,12 +174,14 @@ export function NewSession(props: {
     const [effort, setEffort] = useState<LaunchEffort>('auto')
     const [modelReasoningEffort, setModelReasoningEffort] = useState<CodexReasoningEffort>('default')
     const [opencodeSelectedModel, setOpencodeSelectedModel] = useState<string | null | undefined>(undefined)
+    const [claudeCustomModels, setClaudeCustomModels] = useState<string[]>([])
+    const [claudeModelsLoaded, setClaudeModelsLoaded] = useState(false)
     const [serviceTier, setServiceTier] = useState<NewSessionServiceTier>('standard')
     const [collaborationMode, setCollaborationMode] = useState<CodexCollaborationMode>('default')
     const [copilotAgentMode, setCopilotAgentMode] = useState<CopilotAgentMode>('interactive')
     const [yoloMode, setYoloMode] = useState(loadPreferredYoloMode)
-    const [codexFamilyPermissionMode, setCodexFamilyPermissionMode] = useState<PermissionMode>('default')
-    const [grokPermissionMode, setGrokPermissionMode] = useState<GrokPermissionMode>('default')
+    const [nativePermissionMode, setNativePermissionMode] = useState<PermissionMode>('default')
+    const [grokPermissionMode, setGrokPermissionMode] = useState<PermissionModeOf<typeof Flavors.grok>>('default')
     const [sessionType, setSessionType] = useState<SessionType>('simple')
     const [teamName, setTeamName] = useState('')
     const [memberRole, setMemberRole] = useState('')
@@ -238,6 +232,21 @@ export function NewSession(props: {
     const [isBulkImportingOpencodeSessions, setIsBulkImportingOpencodeSessions] = useState(false)
     const [isOpencodeImportDialogOpen, setIsOpencodeImportDialogOpen] = useState(false)
     const opencodeLoadGenerationRef = useRef(0)
+    const cursorImportApiAdapter = useMemo<LocalSessionImportApi>(() => ({
+        getLocalSessions: (_flavor, cwd, adapterMachineId) => props.api.getCursorSessions(cwd ?? null, adapterMachineId ?? null),
+        importLocalSessions: (_flavor, payload) => props.api.importCursorSessions(payload)
+    }), [props.api])
+    const cursorImport = useLocalSessionImport({
+        api: cursorImportApiAdapter,
+        flavor: 'cursor',
+        directory,
+        machineId,
+        auto: false
+    })
+    const [selectedCursorImportSessionId, setSelectedCursorImportSessionId] = useState<string | null>(null)
+    const [isImportingCursorSession, setIsImportingCursorSession] = useState(false)
+    const [isBulkImportingCursorSessions, setIsBulkImportingCursorSessions] = useState(false)
+    const [isCursorImportDialogOpen, setIsCursorImportDialogOpen] = useState(false)
     const [isCreating, setIsCreating] = useState(false)
     const createInFlightRef = useRef(false)
     const [isBulkImportingCodexSessions, setIsBulkImportingCodexSessions] = useState(false)
@@ -261,6 +270,8 @@ export function NewSession(props: {
         || isBulkImportingDshSessions
         || isImportingOpencodeSession
         || isBulkImportingOpencodeSessions
+        || isImportingCursorSession
+        || isBulkImportingCursorSessions
     )
     const worktreeInputRef = useRef<HTMLInputElement>(null)
     const preserveRestoredDraftRef = useRef(false)
@@ -278,7 +289,7 @@ export function NewSession(props: {
         setEffort('auto')
         setModelReasoningEffort('default')
         setGrokPermissionMode('default')
-        setCodexFamilyPermissionMode(resolvePermissionModeForFlavor('default', agent))
+        setNativePermissionMode(resolvePermissionModeForFlavor('default', agent))
         setServiceTier('standard')
         setCollaborationMode('default')
         setCopilotAgentMode('interactive')
@@ -369,7 +380,7 @@ export function NewSession(props: {
         setCollaborationMode(draft.collaborationMode)
         setCopilotAgentMode(draft.copilotAgentMode)
         setYoloMode(draft.yoloMode)
-        setCodexFamilyPermissionMode(draft.codexFamilyPermissionMode ?? 'default')
+        setNativePermissionMode(draft.nativePermissionMode)
         setGrokPermissionMode(draft.grokPermissionMode)
         setSessionType(draft.sessionType)
         setWorktreeName(draft.worktreeName)
@@ -406,23 +417,9 @@ export function NewSession(props: {
             hubPeerSpawnDefaults.permissionMode,
             targetAgent
         )
-        const savedLaunch = machineId
-            ? loadPreferredLaunchSettings(machineId, targetAgent)
-            : null
-        if (!editedPermissionRef.current && !savedLaunch?.permissionMode) {
-            if (
-                legacyYoloBridge?.agent === targetAgent
-                && usesSharedPermissionModeState(targetAgent)
-                && LEGACY_YOLO_BRIDGE_AGENTS.includes(targetAgent)
-            ) {
-                const bridged = legacyYoloBridge.enabled
-                    ? resolveHapiYoloPermissionMode(targetAgent)
-                    : resolvePermissionModeForFlavor('default', targetAgent)
-                if (bridged) {
-                    setCodexFamilyPermissionMode(bridged)
-                }
-            } else if (usesSharedPermissionModeState(targetAgent)) {
-                setCodexFamilyPermissionMode(remappedPermission)
+        if (!editedPermissionRef.current) {
+            if (usesSharedPermissionModeState(targetAgent)) {
+                setNativePermissionMode(remappedPermission)
             } else if (targetAgent === 'grok') {
                 if (
                     remappedPermission === 'default'
@@ -437,14 +434,14 @@ export function NewSession(props: {
             }
         }
         const hubModelForTarget = hubPeerSpawnDefaults.models[targetAgent]?.trim()
-        if (!editedModelRef.current && !savedLaunch?.model && hubModelForTarget) {
+        if (!editedModelRef.current && hubModelForTarget) {
             if (targetAgent === 'opencode') {
                 setOpencodeSelectedModel(hubModelForTarget)
             } else if (targetAgent === 'agy') {
                 setAgySelectedModel(hubModelForTarget)
             } else if (targetAgent === 'dsh') {
                 setDshSelectedModel(hubModelForTarget)
-            } else {
+            } else if (targetAgent !== 'claude' || claudeModelsLoaded) {
                 setModel(hubModelForTarget)
                 if (targetAgent === 'cursor') {
                     setCursorSelectedBase(hubModelForTarget)
@@ -454,7 +451,7 @@ export function NewSession(props: {
         if (!hasStickyYolo && !editedPermissionRef.current) {
             setYoloMode(isYoloStylePermissionMode(remappedPermission))
         }
-    }, [agent, hubPeerSpawnDefaults, initialStickyPreferences, legacyYoloBridge, machineId])
+    }, [agent, claudeModelsLoaded, hubPeerSpawnDefaults, initialStickyPreferences])
 
     useEffect(() => {
         if (props.machines.length === 0) return
@@ -547,8 +544,6 @@ export function NewSession(props: {
         enabled: agent === 'dsh' && Boolean(machineId) && agentIsAvailableForQueries('dsh')
     })
     const [agySelectedModel, setAgySelectedModel] = useState<string | null>(null)
-    const [claudeCustomModels, setClaudeCustomModels] = useState<string[]>([])
-    const [claudeModelsLoaded, setClaudeModelsLoaded] = useState(false)
     useEffect(() => {
         let cancelled = false
         setClaudeModelsLoaded(false)
@@ -1195,7 +1190,7 @@ export function NewSession(props: {
         agyModelChoices, agySelectedModel, effort])
 
     useEffect(() => {
-        // Restore a remembered model when it is still advertised for this cwd;
+        // Prefer the hub default model when it is advertised for this cwd;
         // otherwise auto-pick the backend default.
         if (
             agent !== 'opencode'
@@ -1219,15 +1214,10 @@ export function NewSession(props: {
         ) {
             return
         }
-        const rememberedModel = machineId
-            ? loadPreferredLaunchSettings(machineId, 'opencode')?.model
-            : null
-        const rememberedModelAvailable = rememberedModel
-            && rememberedModel !== 'auto'
-            && opencodeModelsState.availableModels.some(
-                (candidate) => candidate.modelId === rememberedModel
-            )
-        const fallback = (rememberedModelAvailable ? rememberedModel : null)
+        const hubModel = hubModelsRef.current?.opencode?.trim()
+        const hubModelAdvertised = hubModel
+            && opencodeModelsState.availableModels.some((candidate) => candidate.modelId === hubModel)
+        const fallback = (hubModelAdvertised ? hubModel : null)
             ?? opencodeModelsState.currentModelId
             ?? opencodeModelsState.availableModels[0]?.modelId
             ?? null
@@ -1263,20 +1253,13 @@ export function NewSession(props: {
         const preferred = resolvePreferredLaunchSettings(
             agent,
             savedLaunch,
-            legacyYoloBridge?.agent === agent ? legacyYoloBridge.enabled : null,
-            hubPermissionModeRef.current,
-            claudePreferredModelValues ?? undefined
+            hubPermissionModeRef.current
         )
 
+        // Model always seeds from the hub flavor default (Settings → Agents), never last-used.
         const hubModel = hubModelsRef.current?.[agent]?.trim()
-        // Explicit saved `auto` is native Default — do not replace with hub model.
-        // Absent saved model may still inherit the hub flavor model.
-        const nextModel = agent === 'opencode'
-            ? 'auto'
-            : savedLaunch?.model !== undefined
-                ? preferred.model
-                : (hubModel || preferred.model)
-        // A remembered Claude model that the machine's live catalog no longer
+        const nextModel = agent === 'opencode' ? 'auto' : (hubModel || 'auto')
+        // A hub default Claude model that the machine's live catalog no longer
         // offers is dropped for Default when the catalog was filtered against
         // the gateway's real model ids — there the stale id is definitely
         // unlaunchable. On a stock Anthropic login (`endpointFiltered` absent)
@@ -1293,18 +1276,12 @@ export function NewSession(props: {
             ? claudePreferredModelValues?.[0]
             : undefined
         setModel(claudeModelUnavailable ? 'auto' : (fallbackCustomModel ?? nextModel))
-        setCursorSelectedBase(
-            preferred.cursorSelectedBase !== 'auto'
-                ? preferred.cursorSelectedBase
-                : savedLaunch?.cursorSelectedBase !== undefined
-                    ? preferred.cursorSelectedBase
-                    : (agent === 'cursor' && hubModel ? hubModel : preferred.cursorSelectedBase)
-        )
+        setCursorSelectedBase(agent === 'cursor' && hubModel ? hubModel : 'auto')
         setEffort(preferred.effort)
         setModelReasoningEffort(preferred.modelReasoningEffort)
         setServiceTier(agent === 'codex' ? preferred.serviceTier ?? 'standard' : 'standard')
         if (usesSharedPermissionMode) {
-            setCodexFamilyPermissionMode(preferred.permissionMode ?? resolvePermissionModeForFlavor('default', agent))
+            setNativePermissionMode(preferred.permissionMode ?? resolvePermissionModeForFlavor('default', agent))
         }
         if (agent === 'grok' && !editedPermissionRef.current) {
             const hubMode = hubPermissionModeRef.current
@@ -1319,36 +1296,15 @@ export function NewSession(props: {
                 setGrokPermissionMode('bypassPermissions')
             }
         }
-        // Flavor-specific selectors own the spawn model for OpenCode / AGY.
-        // Prefer a concrete saved model, else hub, else native Default (null).
-        if (agent === 'opencode') {
-            if (savedLaunch?.model !== undefined && savedLaunch.model !== 'auto') {
-                setOpencodeSelectedModel(savedLaunch.model)
-            } else if (savedLaunch?.model === 'auto') {
-                setOpencodeSelectedModel(null)
-            } else {
-                setOpencodeSelectedModel(hubModel || null)
-            }
-        } else {
-            setOpencodeSelectedModel(null)
-        }
+        // Flavor-specific selectors own the spawn model for OpenCode / AGY: hub, else native Default (null).
+        setOpencodeSelectedModel(agent === 'opencode' ? hubModel || null : null)
         agyModelPickedByUserRef.current = false
-        if (agent === 'agy') {
-            if (savedLaunch?.model !== undefined && savedLaunch.model !== 'auto') {
-                setAgySelectedModel(savedLaunch.model)
-            } else if (savedLaunch?.model === 'auto') {
-                setAgySelectedModel(null)
-            } else {
-                setAgySelectedModel(hubModel || null)
-            }
-        } else {
-            setAgySelectedModel(null)
-        }
+        setAgySelectedModel(agent === 'agy' ? hubModel || null : null)
         // Validate restored DSH models against the selected machine's catalog.
         setDshSelectedModel(
             agent === 'dsh' && nextModel !== 'auto' ? nextModel : null
         )
-    }, [agent, claudeModelsState.availableModels, claudeModelsState.endpointFiltered, claudePreferredModelValues, legacyYoloBridge, machineId, preferredModelCatalogReady, usesSharedPermissionMode])
+    }, [agent, claudeModelsState.availableModels, claudeModelsState.endpointFiltered, claudePreferredModelValues, machineId, preferredModelCatalogReady, usesSharedPermissionMode])
 
     useEffect(() => {
         if (
@@ -1541,6 +1497,10 @@ export function NewSession(props: {
         }
     }, [agent, machineId, props.api, trimmedDirectory, t])
 
+    useEffect(() => {
+        setSelectedCursorImportSessionId((current) => current && cursorImport.sessions.some((session) => session.id === current) ? current : null)
+    }, [cursorImport.sessions])
+
     const formatClaudeImportError = useCallback((code?: string, message?: string): string => {
         if (code === 'transcript_diverged') return t('claudeImport.error.diverged')
         if (code === 'session_active') return t('claudeImport.error.active')
@@ -1656,6 +1616,13 @@ export function NewSession(props: {
         }
     }, [agent, machineId, props.api, trimmedDirectory, t])
 
+    const formatCursorImportError = useCallback((code?: string, message?: string): string => {
+        if (!code) return message?.trim() || t('cursorImport.failed.body')
+        const key = `cursorImport.error.${code}` as const
+        const localized = t(key)
+        if (localized !== key) return localized
+        return message?.trim() || t('cursorImport.failed.body')
+    }, [t])
     const formatOpencodeImportError = useCallback((code?: string, message?: string): string => {
         if (code === 'transcript_diverged') return t('opencodeSync.error.diverged')
         if (code === 'session_active') return t('opencodeSync.error.active')
@@ -2096,6 +2063,65 @@ export function NewSession(props: {
         trimmedDirectory
     ])
 
+    const handleBulkImportCursorSessions = useCallback(async (sessionIds: string[]) => {
+        if (isBulkImportingCursorSessions || cursorImport.isLoading) return
+        setIsBulkImportingCursorSessions(true)
+        try {
+            const result = await props.api.importCursorSessions({
+                sessionIds,
+                cwd: trimmedDirectory || null,
+                machineId: cursorImport.machineId ?? machineId
+            })
+            const importedCount = result.results.filter((item) => item.hapiSessionId && !item.error && item.action === 'created').length
+            const failed = result.results.filter((item) => item.error)
+            if (importedCount > 0) {
+                addToast({
+                    title: t('cursorImport.success.title'),
+                    body: t('cursorImport.success.body', { n: importedCount }),
+                    sessionId: '',
+                    url: ''
+                })
+                await refetchSessions()
+                await cursorImport.refresh()
+            }
+            if (failed.length > 0) {
+                const first = failed[0]!.error!
+                addToast({
+                    title: t('cursorImport.failed.title'),
+                    body: t('cursorImport.failed.partial', {
+                        failed: failed.length,
+                        reason: formatCursorImportError(first.code, first.message)
+                    }),
+                    sessionId: '',
+                    url: ''
+                })
+                return
+            }
+            setIsCursorImportDialogOpen(false)
+            setSelectedCursorImportSessionId(null)
+        } catch (importError) {
+            addToast({
+                title: t('cursorImport.failed.title'),
+                body: apiErrorMessage(importError, t('cursorImport.failed.body')),
+                sessionId: '',
+                url: ''
+            })
+        } finally {
+            setIsBulkImportingCursorSessions(false)
+        }
+    }, [
+        addToast,
+        cursorImport.isLoading,
+        cursorImport.machineId,
+        cursorImport.refresh,
+        formatCursorImportError,
+        isBulkImportingCursorSessions,
+        machineId,
+        props.api,
+        refetchSessions,
+        t,
+        trimmedDirectory
+    ])
     const selectedCodexImportSession = useMemo(
         () => codexImportSessions.find((session) => session.id === selectedCodexImportSessionId) ?? null,
         [codexImportSessions, selectedCodexImportSessionId]
@@ -2115,6 +2141,10 @@ export function NewSession(props: {
     const selectedOpencodeImportSession = useMemo(
         () => opencodeImportSessions.find((session) => session.id === selectedOpencodeImportSessionId) ?? null,
         [opencodeImportSessions, selectedOpencodeImportSessionId]
+    )
+    const selectedCursorImportSession = useMemo(
+        () => cursorImport.sessions.find((session) => session.id === selectedCursorImportSessionId) ?? null,
+        [cursorImport.sessions, selectedCursorImportSessionId]
     )
     // Pi history import reopens the native session as-is; the launch-only
     // model/effort controls would silently not apply, so hide them.
@@ -2206,7 +2236,7 @@ export function NewSession(props: {
             collaborationMode,
             copilotAgentMode,
             yoloMode,
-            codexFamilyPermissionMode,
+            nativePermissionMode,
             grokPermissionMode,
             sessionType,
             worktreeName
@@ -2227,7 +2257,7 @@ export function NewSession(props: {
         collaborationMode,
         copilotAgentMode,
         yoloMode,
-        codexFamilyPermissionMode,
+        nativePermissionMode,
         grokPermissionMode,
         sessionType,
         worktreeName,
@@ -2253,6 +2283,11 @@ export function NewSession(props: {
 
     const handleSelectOpencodeImportSession = useCallback((session: OpencodeLocalSessionSummary) => {
         setSelectedOpencodeImportSessionId(session.id)
+        if (session.cwd?.trim()) setDirectory(session.cwd.trim())
+    }, [])
+
+    const handleSelectCursorImportSession = useCallback((session: LocalSessionListItem) => {
+        setSelectedCursorImportSessionId(session.id)
         if (session.cwd?.trim()) setDirectory(session.cwd.trim())
     }, [])
 
@@ -2378,27 +2413,24 @@ export function NewSession(props: {
                         : agent === 'cursor'
                         ? (model === 'auto' || !model ? 'auto' : model)
                         : (model !== 'auto' ? model : undefined)
-            const resolvedEffort = (agent === 'claude' || agent === 'grok' || agent === 'pi'
-                || (agent === 'agy' && agySelectedModel !== null
-                    && (!agySelectedChoice || agySelectedChoice.supportedEfforts.some((level) => level === effort)))) && effort !== 'auto'
+            const effortWireField = getEffortRequestWireField(agent)
+            const launchGatedByModel = isEffortLaunchGatedBySelectedModel(agent)
+            // Flavors that gate launch effort on the selected model only offer
+            // the levels that model advertises; the model choices the form
+            // supports today are the AGY catalog.
+            const selectedModelSupportedEfforts = agySelectedChoice?.supportedEfforts ?? null
+            const resolvedEffort = effortWireField === 'effort' && effort !== 'auto'
+                && (!launchGatedByModel || (agySelectedModel !== null
+                    && (!selectedModelSupportedEfforts || selectedModelSupportedEfforts.some((level) => level === effort))))
                 ? effort
                 : undefined
-            const resolvedModelReasoningEffort = (agent === 'codex' || agent === 'dsh' || agent === 'opencode') && modelReasoningEffort !== 'default'
+            const resolvedModelReasoningEffort = (effortWireField === 'modelReasoningEffort' || agent === 'dsh') && modelReasoningEffort !== 'default'
                 ? modelReasoningEffort
                 : undefined
             const preferredLaunchSettings = {
-                model: agent === 'agy'
-                    ? (agySelectedModel ?? 'auto')
-                    : agent === 'dsh'
-                        ? (dshSelectedModel ?? 'auto')
-                        : agent === 'opencode'
-                        ? (opencodeSelectedModel ?? 'auto')
-                        : model,
-                cursorSelectedBase,
                 effort,
                 modelReasoningEffort,
-                ...(agent === 'codex' && showCodexFastMode ? { serviceTier } : {}),
-                ...(usesSharedPermissionMode ? { permissionMode: codexFamilyPermissionMode } : {})
+                ...(agent === 'codex' && showCodexFastMode ? { serviceTier } : {})
             }
             const resolvedServiceTier = agent === 'codex' && showCodexFastMode
                 ? serviceTier
@@ -2417,7 +2449,7 @@ export function NewSession(props: {
                     modelReasoningEffort: resolvedModelReasoningEffort ?? null,
                     serviceTier: resolvedServiceTier,
                     collaborationMode: resolvedCollaborationMode ?? 'default',
-                    yolo: codexFamilyPermissionMode === 'yolo'
+                    yolo: nativePermissionMode === 'yolo'
                 })
                 if (result.success) {
                     const importedSessionId = result.hapiSessionIds?.[0]
@@ -2428,8 +2460,8 @@ export function NewSession(props: {
                     // 这里立刻 resume，避免进入会话页时先看到离线，等首条消息才触发启动。
                     const resumedSessionId = await props.api.resumeSession(
                         importedSessionId,
-                        codexFamilyPermissionMode !== 'default'
-                            ? { permissionMode: codexFamilyPermissionMode }
+                        nativePermissionMode !== 'default'
+                            ? { permissionMode: nativePermissionMode }
                             : undefined
                     )
                     haptic.notification('success')
@@ -2455,7 +2487,7 @@ export function NewSession(props: {
                     machineId: claudeImportMachineId ?? machineId,
                     model: resolvedModel ?? null,
                     effort: resolvedEffort ?? null,
-                    permissionMode: yoloMode ? 'bypassPermissions' : 'default'
+                    permissionMode: nativePermissionMode
                 })
                 const imported = result.results.find((item) => item.claudeSessionId === selectedClaudeImportSession.id)
                 if (imported?.error) {
@@ -2551,7 +2583,7 @@ export function NewSession(props: {
                     machineId: opencodeImportMachineId ?? machineId,
                     model: resolvedModel ?? null,
                     modelReasoningEffort: resolvedModelReasoningEffort ?? null,
-                    permissionMode: codexFamilyPermissionMode
+                    permissionMode: nativePermissionMode
                 })
                 const imported = result.results.find((item) => item.opencodeSessionId === selectedOpencodeImportSession.id)
                 if (imported?.error) {
@@ -2561,6 +2593,31 @@ export function NewSession(props: {
                     return
                 }
                 if (!imported?.hapiSessionId) throw new Error(result.error || t('opencodeSync.failed.body'))
+                const reopened = await props.api.reopenSession(imported.hapiSessionId)
+                haptic.notification('success')
+                savePreferredLaunchSettings(machineId, agent, preferredLaunchSettings)
+                clearNewSessionFormDraft()
+                setLastUsedMachineId(machineId)
+                addRecentPath(machineId, trimmedDirectory)
+                props.onSuccess(reopened.sessionId)
+                return
+            }
+
+            if (agent === 'cursor' && selectedCursorImportSession) {
+                setIsImportingCursorSession(true)
+                const result = await props.api.importCursorSessions({
+                    sessionIds: [selectedCursorImportSession.id],
+                    cwd: selectedCursorImportSession.cwd ?? trimmedDirectory,
+                    machineId: cursorImport.machineId ?? machineId
+                })
+                const imported = result.results.find((item) => item.cursorSessionId === selectedCursorImportSession.id)
+                if (imported?.error) {
+                    setIsImportingCursorSession(false)
+                    haptic.notification('error')
+                    setError(formatCursorImportError(imported.error.code, imported.error.message))
+                    return
+                }
+                if (!imported?.hapiSessionId) throw new Error(result.error || t('cursorImport.failed.body'))
                 const reopened = await props.api.reopenSession(imported.hapiSessionId)
                 haptic.notification('success')
                 savePreferredLaunchSettings(machineId, agent, preferredLaunchSettings)
@@ -2582,7 +2639,7 @@ export function NewSession(props: {
                 permissionMode: agent === 'grok'
                     ? grokPermissionMode
                     : usesSharedPermissionMode
-                        ? codexFamilyPermissionMode
+                        ? nativePermissionMode
                         : undefined,
                 sessionType: sessionType === 'team' ? 'simple' : sessionType,
                 worktreeName: sessionType === 'worktree' ? (worktreeName.trim() || undefined) : undefined,
@@ -2625,6 +2682,7 @@ export function NewSession(props: {
             setIsImportingPiSession(false)
             setIsImportingDshSession(false)
             setIsImportingOpencodeSession(false)
+            setIsImportingCursorSession(false)
             haptic.notification('error')
             setError(e instanceof Error ? e.message : 'Failed to create session')
         } finally {
@@ -2860,6 +2918,19 @@ export function NewSession(props: {
                     onClear={() => setSelectedOpencodeImportSessionId(null)}
                 />
             ) : null}
+            {sessionType !== 'team' && !props.teamId && agent === 'cursor' ? (
+                <CursorImportActions
+                    selectedSession={selectedCursorImportSession}
+                    isLoading={cursorImport.isLoading}
+                    isDisabled={isFormDisabled}
+                    error={cursorImport.error}
+                    onChooseHistory={() => {
+                        setIsCursorImportDialogOpen(true)
+                        void cursorImport.refresh()
+                    }}
+                    onClear={() => setSelectedCursorImportSessionId(null)}
+                />
+            ) : null}
             {agent === 'dsh' ? (
                 <ModelSelector
                     agent={agent}
@@ -3024,16 +3095,16 @@ export function NewSession(props: {
             ) : null}
             <PermissionField
                 agent={agent}
-                nativeValue={agent === 'grok' ? grokPermissionMode : codexFamilyPermissionMode}
+                nativeValue={agent === 'grok' ? grokPermissionMode : nativePermissionMode}
                 yoloMode={yoloMode}
                 autoPermissionModeSupported={agent === 'grok' ? grokModelsState.autoPermissionModeSupported : null}
                 isDisabled={isFormDisabled || claudeModelsLoading}
                 onNativeChange={(mode) => {
                     editedPermissionRef.current = true
                     if (agent === 'grok') {
-                        setGrokPermissionMode(mode as GrokPermissionMode)
+                        setGrokPermissionMode(mode as PermissionModeOf<typeof Flavors.grok>)
                     } else {
-                        setCodexFamilyPermissionMode(mode)
+                        setNativePermissionMode(mode)
                     }
                 }}
                 onYoloToggle={(value) => {
@@ -3068,7 +3139,7 @@ export function NewSession(props: {
             ) : null}
 
             <ActionButtons
-                isPending={isCreating || isPending || isImportingCodexSession || isImportingPiSession || isImportingDshSession || isImportingOpencodeSession}
+                isPending={isCreating || isPending || isImportingCodexSession || isImportingPiSession || isImportingDshSession || isImportingOpencodeSession || isImportingClaudeSession || isImportingCursorSession}
                 canCreate={canCreate}
                 isDisabled={isFormDisabled}
                 createLabel={createLabel}
@@ -3179,6 +3250,26 @@ export function NewSession(props: {
                 }}
                 isPending={isBulkImportingOpencodeSessions}
                 isLoading={isLoadingOpencodeImportSessions}
+            />
+            <CursorSessionImportDialog
+                isOpen={isCursorImportDialogOpen}
+                onClose={() => setIsCursorImportDialogOpen(false)}
+                sessions={cursorImport.sessions}
+                currentSessionId={selectedCursorImportSessionId}
+                currentWorkDirectory={trimmedDirectory}
+                onConfirm={async (sessionIds) => {
+                    if (sessionIds.length === 1) {
+                        const session = cursorImport.sessions.find((candidate) => candidate.id === sessionIds[0])
+                        if (session) {
+                            handleSelectCursorImportSession(session)
+                            setIsCursorImportDialogOpen(false)
+                        }
+                        return
+                    }
+                    await handleBulkImportCursorSessions(sessionIds)
+                }}
+                isPending={isBulkImportingCursorSessions}
+                isLoading={cursorImport.isLoading}
             />
             <ConfirmDialog
                 isOpen={isDuplicateMergeConfirmOpen && duplicateSessionGroups.length > 0}

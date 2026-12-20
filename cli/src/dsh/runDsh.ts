@@ -218,10 +218,18 @@ function resolveRequestedModel(
     throw new Error(`DeepSeek Harness model not found: ${requested}`)
 }
 
+export type DshLaunchPermissionMode = DshPermissionMode | 'safe-yolo' | 'yolo'
+
+function normalizeDshLaunchPermissionMode(mode: DshLaunchPermissionMode | undefined): DshPermissionMode | undefined {
+    if (mode === 'yolo') return 'danger-full-access'
+    if (mode === 'safe-yolo') return 'workspace-write'
+    return mode
+}
+
 export async function runDsh(opts: {
     startedBy?: 'runner' | 'terminal'
     startingMode?: 'local' | 'remote'
-    permissionMode?: DshPermissionMode
+    permissionMode?: DshLaunchPermissionMode
     model?: string
     modelReasoningEffort?: string
     resumeSessionId?: string
@@ -230,6 +238,7 @@ export async function runDsh(opts: {
     reservedSessionId?: string
     workingDirectory?: string
 } = {}): Promise<void> {
+    const requestedPermissionMode = normalizeDshLaunchPermissionMode(opts.permissionMode)
     const workingDirectory = opts.workingDirectory ?? getInvokedCwd()
     const startedBy = opts.startedBy ?? 'terminal'
     const startingMode = 'remote' as const
@@ -291,7 +300,7 @@ export async function runDsh(opts: {
     let nativeSessionId = opts.resumeSessionId ?? sessionInfo.metadata?.dshSessionId ?? null
     let thinking = false
     let stopped = false
-    let currentPermissionMode: DshPermissionMode = opts.permissionMode
+    let currentPermissionMode: DshPermissionMode = requestedPermissionMode
         ?? (sessionInfo.permissionMode as DshPermissionMode | undefined)
         ?? 'default'
     let nativeDefaultPermissionMode: DshNativePermissionMode | null = null
@@ -714,9 +723,9 @@ export async function runDsh(opts: {
             currentReasoningEffort = currentSelection.reasoningEffort ?? null
         }
 
-        if (shouldApplyDshPermissionPreset(opts.permissionMode, projectedPermission)) {
-            await client.setPermissionPreset(nativeSessionId, opts.permissionMode)
-            currentPermissionMode = opts.permissionMode
+        if (shouldApplyDshPermissionPreset(requestedPermissionMode, projectedPermission)) {
+            await client.setPermissionPreset(nativeSessionId, requestedPermissionMode)
+            currentPermissionMode = requestedPermissionMode
         }
 
         registerSessionConfigRpc<DshPermissionMode>({

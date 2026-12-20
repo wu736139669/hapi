@@ -25,6 +25,7 @@ import {
 import { createEventsRoutes } from './routes/events'
 import { createFeaturesRoutes } from './routes/features'
 import { createSessionsRoutes } from './routes/sessions'
+import { createSessionReceiptRoutes } from './routes/sessionReceipts'
 import { createMessagesRoutes } from './routes/messages'
 import { createPermissionsRoutes } from './routes/permissions'
 import { createMachinesRoutes } from './routes/machines'
@@ -38,6 +39,7 @@ import { createClaudeSessionRoutes } from './routes/claudeSessions'
 import { createPiSessionRoutes } from './routes/piSessions'
 import { createDshSessionRoutes } from './routes/dshSessions'
 import { createOpencodeSessionRoutes } from './routes/opencodeSessions'
+import { createCursorLocalSessionRoutes } from './routes/cursorLocalSessions'
 import { createPushRoutes } from './routes/push'
 import { createDevicesRoutes } from './routes/devices'
 import { createLiveActivityRoutes } from './routes/liveActivities'
@@ -250,12 +252,26 @@ function withVaryAcceptEncoding(response: Response): Response {
     }
 }
 
-function getStaticCacheHeaders(requestPath: string, options?: { spaFallback?: boolean }): Record<string, string> {
+export function getStaticCacheHeaders(requestPath: string, options?: { spaFallback?: boolean }): Record<string, string> {
     if (!options?.spaFallback && requestPath === '/sw.js') {
         return {
             'Cache-Control': 'no-store, no-cache, must-revalidate',
             'CDN-Cache-Control': 'no-store',
             'Cloudflare-CDN-Cache-Control': 'no-store'
+        }
+    }
+    if (!options?.spaFallback && requestPath.startsWith('/assets/fonts/')) {
+        // copyKaTeXFonts (web/vite.config.ts) copies the katex fonts into
+        // assets/fonts/ under their original, non-content-hashed names — the
+        // only non-hashed family under /assets/ — so they must not get the
+        // blanket immutable rule: a katex upgrade can revise a same-named
+        // font, and immutable would pin stale bytes for up to a year in the
+        // browser HTTP cache, the SW precache (vite-plugin-pwa's default
+        // dontCacheBustURLsMatching ^assets/ leaves these entries without a
+        // revision, so workbox installs fetch them through the HTTP cache)
+        // and any CDN edge that respects origin max-age.
+        return {
+            'Cache-Control': 'public, max-age=86400'
         }
     }
     if (!options?.spaFallback && requestPath.startsWith('/assets/')) {
@@ -323,6 +339,7 @@ export function createWebApp(options: {
     dataDir?: string
     refreshUsage?: () => Promise<void>
     getLiveActivityControl?: () => LiveActivityControl | null
+    hubId?: string
 }): Hono<WebAppEnv> {
     const app = new Hono<WebAppEnv>()
 
@@ -374,6 +391,7 @@ export function createWebApp(options: {
     app.get('/health', (c) => c.json({
         status: 'ok',
         protocolVersion: PROTOCOL_VERSION,
+        ...(options.hubId ? { hubId: options.hubId } : {}),
         capabilities: {
             workGraph: true,
             titleSuggestion: readTitleProviderConfig() !== null
@@ -409,11 +427,12 @@ export function createWebApp(options: {
         isGuestTokenActive: (shareToken) => options.store.sessionShares.getActiveByToken(shareToken) !== null
     }))
     app.route('/api', createSessionsRoutes(options.getSyncEngine, options.store))
+    app.route('/api', createSessionReceiptRoutes(options.getSyncEngine))
     app.route('/api', createMessagesRoutes(options.getSyncEngine))
     app.route('/api', createPermissionsRoutes(options.getSyncEngine))
     app.route('/api', createMachinesRoutes(options.getSyncEngine, options.getTeamService, { dataDir: configuration.dataDir }))
     app.route('/api', createStorageRoutes(configuration.dbPath))
-    app.route('/api', createHubSettingsRoutes(configuration.dataDir, () => configuration.teamsEnabled, options.getSyncEngine))
+    app.route('/api', createHubSettingsRoutes(configuration.dataDir, options.getSyncEngine, () => configuration.teamsEnabled))
     // Team dashboard usage: scanning the usage ledger is heavier than the other
     // reads, so keep one namespace-wide per-session map for a minute and filter
     // it per request. Usage stays owner-only, matching /api/usage/summary.
@@ -487,9 +506,15 @@ export function createWebApp(options: {
         store: options.store,
         getSyncEngine: options.getSyncEngine
     }))
+    // Cursor: same REST pair as the registry flavors, but import runs ACP
+    // prepare/verify then attaches an empty-message HAPI row (resume owns scrollback).
+    app.route('/api', createCursorLocalSessionRoutes({
+        store: options.store,
+        getSyncEngine: options.getSyncEngine
+    }))
     app.route('/api', createPushRoutes(options.store, options.vapidPublicKey))
     app.route('/api', createClaudeModelsRoutes(options.dataDir ?? configuration.dataDir))
-    app.route('/api', createDevicesRoutes(options.store))
+    app.route('/api', createDevicesRoutes(options.store, options.hubId))
     app.route('/api', createLiveActivityRoutes({
         store: options.store,
         getSyncEngine: options.getSyncEngine,
@@ -676,6 +701,7 @@ export async function startWebServer(options: {
     dataDir: string
     refreshUsage?: () => Promise<void>
     getLiveActivityControl?: () => LiveActivityControl | null
+    hubId?: string
 }): Promise<BunServer<WebSocketData>> {
     const isCompiled = isBunCompiled()
     const embeddedAssetMap = isCompiled ? await loadEmbeddedAssetMap() : null
@@ -693,7 +719,8 @@ export async function startWebServer(options: {
         relayMode: options.relayMode,
         officialWebUrl: options.officialWebUrl,
         refreshUsage: options.refreshUsage,
-        getLiveActivityControl: options.getLiveActivityControl
+        getLiveActivityControl: options.getLiveActivityControl,
+        hubId: options.hubId
     })
 
     const configuration = getConfiguration()

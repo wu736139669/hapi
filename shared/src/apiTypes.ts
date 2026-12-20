@@ -24,6 +24,7 @@ import type {
     Machine,
     Session
 } from './schemas'
+import { BLOCKED_ACK_REASON_MAX_CHARS } from './notifyAttention'
 import type { SessionSummary } from './sessionSummary'
 
 export const CreateOrLoadMachineRequestSchema = z.object({
@@ -73,15 +74,27 @@ export const CliMessagesResponseSchema = z.object({
 
 export type CliMessagesResponse = z.infer<typeof CliMessagesResponseSchema>
 
+/** Hub policy for agent-driven session titles (tiann/hapi#271). */
+export const AgentTitlePolicySchema = z.enum(['allow_rename', 'name_once'])
+export type AgentTitlePolicy = z.infer<typeof AgentTitlePolicySchema>
+
 export const CreateSessionResponseSchema = z.object({
     session: SessionSchema,
     /** Hub opt-in for AGENT_NOTIFY_SUMMARY prompt injection (default off when omitted). */
     sessionSummaryContract: z.boolean().optional(),
     /** Hub opt-in: Cursor auto-bridge after transient model errors (default off). */
-    autoBridgeTransientModelErrors: z.boolean().optional()
+    autoBridgeTransientModelErrors: z.boolean().optional(),
+    /**
+     * Hub agent title policy. Default `allow_rename` when omitted (older hubs).
+     * `name_once` lets agents set a title only while untitled, then locks.
+     */
+    agentTitlePolicy: AgentTitlePolicySchema.optional()
 })
 
 export type CreateSessionResponse = z.infer<typeof CreateSessionResponseSchema>
+
+export const MessageDeliveryModeSchema = z.enum(['queue', 'steer'])
+export type MessageDeliveryMode = z.infer<typeof MessageDeliveryModeSchema>
 
 export const HubSettingsResponseSchema = z.object({
     sessionSummaryContract: z.boolean(),
@@ -92,6 +105,12 @@ export const HubSettingsResponseSchema = z.object({
     /** Whether the running hub process currently has teams enabled. */
     teamsEnabledActive: z.boolean().optional(),
     autoBridgeTransientModelErrors: z.boolean(),
+    /** Translate user prompts to English in sessions without an explicit per-session choice. */
+    translateInputByDefault: z.boolean(),
+    /** How a `deliveryMode: 'default'` message reaches a running turn. Absent on older hubs (queue). */
+    followUpDefault: MessageDeliveryModeSchema.optional(),
+    /** Agent title naming vs renaming policy (default allow_rename). */
+    agentTitlePolicy: AgentTitlePolicySchema,
     peerSpawnDefaults: ResolvedPeerSpawnDefaultsSchema
 })
 
@@ -103,6 +122,9 @@ export const UpdateHubSettingsRequestSchema = z
         sessionSummaryInChat: z.boolean().optional(),
         teamsEnabled: z.boolean().optional(),
         autoBridgeTransientModelErrors: z.boolean().optional(),
+        translateInputByDefault: z.boolean().optional(),
+        followUpDefault: MessageDeliveryModeSchema.optional(),
+        agentTitlePolicy: AgentTitlePolicySchema.optional(),
         peerSpawnDefaults: PeerSpawnDefaultsSchema.optional()
     })
     .refine(
@@ -110,6 +132,9 @@ export const UpdateHubSettingsRequestSchema = z
             || data.sessionSummaryInChat !== undefined
             || data.teamsEnabled !== undefined
             || data.autoBridgeTransientModelErrors !== undefined
+            || data.translateInputByDefault !== undefined
+            || data.followUpDefault !== undefined
+            || data.agentTitlePolicy !== undefined
             || data.peerSpawnDefaults !== undefined,
         { message: 'At least one hub setting field is required' }
     )
@@ -146,7 +171,9 @@ export type AuthResponse = {
     }
 }
 
-export type SessionsResponse = { sessions: SessionSummary[] }
+/** `hubGeneration`: see `SessionCache.hubGeneration` (#1717 cold-review round 29). */
+export type SessionsResponse = { sessions: SessionSummary[]; serverTime?: number; hubGeneration?: string }
+export type ScratchlistSessionIdsResponse = { sessionIds: string[] }
 export type SessionContentMatch = {
     messageId: string
     role: 'user' | 'assistant'
@@ -250,21 +277,29 @@ export const CursorChatStoreStatusSchema = z.object({
 
 export type CursorChatStoreStatus = z.infer<typeof CursorChatStoreStatusSchema>
 
+/** CLI-authored import/projection meta. Closed Zod object — declare fields or they strip. */
+export const CliImportedMessageMetaSchema = z.object({
+    sentFrom: z.literal('cli'),
+    // Optional Claude chain ids when a projected/imported user row carries them (#2853).
+    uuid: z.string().optional(),
+    parentUuid: z.string().nullable().optional()
+})
+
 export const CodexImportedMessageSchema = z.union([
     z.object({
         role: z.literal('user'),
         content: z.object({ type: z.literal('text'), text: z.string() }),
-        meta: z.object({ sentFrom: z.literal('cli') })
+        meta: CliImportedMessageMetaSchema
     }),
     z.object({
         role: z.literal('agent'),
         content: z.object({ type: z.literal('codex'), data: z.unknown() }),
-        meta: z.object({ sentFrom: z.literal('cli') })
+        meta: CliImportedMessageMetaSchema
     }),
     z.object({
         role: z.literal('agent'),
         content: z.object({ type: z.literal('event'), data: z.unknown() }),
-        meta: z.object({ sentFrom: z.literal('cli') })
+        meta: CliImportedMessageMetaSchema
     })
 ])
 
@@ -311,19 +346,26 @@ export const ClaudeImportedMessageContentSchema = z.union([
     z.object({
         role: z.literal('user'),
         content: z.object({ type: z.literal('text'), text: z.string() }),
-        meta: z.object({ sentFrom: z.literal('cli') })
+        meta: CliImportedMessageMetaSchema
     }),
     z.object({
         role: z.literal('agent'),
         content: z.object({ type: z.literal('output'), data: z.unknown() }),
-        meta: z.object({ sentFrom: z.literal('cli') })
+        meta: CliImportedMessageMetaSchema
     })
 ])
 
+/**
+ * One importable Claude transcript entry: supports both the native uuid shape
+ * (stable across session-id rotation) and localId-keyed RPC entries.
+ */
 export const ClaudeImportedMessageSchema = z.object({
-    localId: z.string().min(1),
-    createdAt: z.number(),
+    uuid: z.string().min(1).optional(),
+    localId: z.string().min(1).optional(),
+    createdAt: z.number().optional(),
     content: ClaudeImportedMessageContentSchema
+}).refine((value) => Boolean(value.uuid || value.localId), {
+    message: 'uuid or localId is required'
 })
 
 export const ClaudeLocalSessionSummarySchema = z.object({
@@ -334,7 +376,7 @@ export const ClaudeLocalSessionSummarySchema = z.object({
     file: z.string().min(1),
     modifiedAt: z.number(),
     model: z.string().nullable().optional(),
-    messageCount: z.number().int().nonnegative()
+    messageCount: z.number().int().nonnegative().optional()
 })
 
 export const ClaudeLocalSessionWithMessagesSchema = ClaudeLocalSessionSummarySchema.extend({
@@ -471,6 +513,32 @@ export const OpencodeLocalSessionWithMessagesSchema = OpencodeLocalSessionSummar
     messages: z.array(OpencodeImportedMessageSchema)
 })
 
+export const PrepareCursorImportRpcRequestSchema = z.object({
+    uuid: z.string().min(1),
+    workspacePath: z.string().nullable().optional()
+})
+
+export const PrepareCursorImportRpcResponseSchema = z.union([
+    z.object({
+        success: z.literal(true),
+        uuid: z.string().min(1),
+        sourceFormat: z.enum(['acp', 'legacy']),
+        workspacePath: z.string().min(1),
+        title: z.string(),
+        hostName: z.string(),
+        durationMs: z.number()
+    }),
+    z.object({
+        success: z.literal(false),
+        uuid: z.string().min(1),
+        reason: z.string().min(1),
+        message: z.string().min(1),
+        durationMs: z.number()
+    })
+])
+
+export type PrepareCursorImportRpcRequest = z.infer<typeof PrepareCursorImportRpcRequestSchema>
+export type PrepareCursorImportRpcResponse = z.infer<typeof PrepareCursorImportRpcResponseSchema>
 export const MAX_OPENCODE_SESSION_IMPORTS = 200
 
 export const ListOpencodeSessionsRpcRequestSchema = z.object({
@@ -543,9 +611,10 @@ export const SESSION_NAME_MAX_LENGTH = 255
 
 export const RenameSessionRequestSchema = z.object({
     name: z.string().min(1).max(SESSION_NAME_MAX_LENGTH).optional(),
-    titleLocked: z.boolean().optional()
-}).refine(value => value.name !== undefined || value.titleLocked !== undefined, {
-    message: 'name or titleLocked is required'
+    titleLocked: z.boolean().optional(),
+    translateInput: z.boolean().optional()
+}).refine(value => value.name !== undefined || value.titleLocked !== undefined || value.translateInput !== undefined, {
+    message: 'name, titleLocked, or translateInput is required'
 })
 
 export type RenameSessionRequest = z.infer<typeof RenameSessionRequestSchema>
@@ -754,6 +823,21 @@ export const TeamHumanMessageRequestSchema = z.object({
 })
 
 export type TeamHumanMessageRequest = z.infer<typeof TeamHumanMessageRequestSchema>
+
+/** Manual unblock (#1717). Reason is required — see `SessionBlockedAck`. */
+export const SetSessionBlockedAckRequestSchema = z.object({
+    reason: z.string().trim().min(1).max(BLOCKED_ACK_REASON_MAX_CHARS),
+    /** Timestamp of the blocker the operator was looking at when they opened
+     *  the dialog. The watermark is set to this rather than to the hub's
+     *  receive time, so a blocker that arrived while the dialog was open is
+     *  not silently covered by a reason written for an earlier one.
+     *  Optional: an older client omits it and keeps the previous behaviour. */
+    observedAt: z.number().int().nonnegative().safe().optional(),
+    /** Identity of that blocker, so the acknowledgement covers exactly it
+     *  rather than everything older than its timestamp. */
+    observedKey: z.string().max(256).optional()
+})
+export type SetSessionBlockedAckRequest = z.infer<typeof SetSessionBlockedAckRequestSchema>
 export type SessionPinMode = SetSessionPinnedRequest['mode']
 
 /**
@@ -1010,15 +1094,14 @@ export const MessagesQuerySchema = z.object({
 
 export type MessagesQuery = z.infer<typeof MessagesQuerySchema>
 
-export const MessageDeliveryModeSchema = z.enum(['queue', 'steer'])
-export type MessageDeliveryMode = z.infer<typeof MessageDeliveryModeSchema>
 
 export const SendMessageRequestSchema = z.object({
     text: z.string(),
     localId: z.string().min(1).optional(),
     attachments: z.array(AttachmentMetadataSchema).optional(),
     scheduledAt: z.number().int().positive().nullable().optional(),
-    deliveryMode: MessageDeliveryModeSchema.optional()
+    /** `default` follows the hub's `followUpDefault`; omitted means queue. */
+    deliveryMode: z.enum([...MessageDeliveryModeSchema.options, 'default']).optional()
 }).refine(
     (data) => data.scheduledAt == null || typeof data.localId === 'string',
     { message: 'scheduledAt requires localId', path: ['localId'] }
@@ -1132,6 +1215,8 @@ export type ForkConversationRpcResult = {
     sessionId?: string
     /** When true, hub must spawn with --fork-session (Claude). */
     forkSession?: boolean
+    /** Claude fork at a message: resume the child truncated to this entry uuid. */
+    resumeSessionAt?: string
 }
 
 /** Raw RPC response, including generic serialized handler failures. */
@@ -1236,7 +1321,10 @@ export const SpawnSessionRequestSchema = z.object({
         id: z.string().min(1),
         name: z.string(),
         role: z.string().min(1)
-    }).optional()
+    }).optional(),
+    /** Session that asked for this spawn (spawn_peer). The hub derives the new
+     *  session's group leader from it; an unknown id leaves the session ungrouped. */
+    parentSessionId: z.string().min(1).optional()
 })
 
 export type SpawnSessionRequest = z.infer<typeof SpawnSessionRequestSchema>

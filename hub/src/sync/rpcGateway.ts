@@ -21,8 +21,10 @@ import {
     ListCodexSessionsRpcResponseSchema,
     ListDshSessionsRpcResponseSchema,
     ListOpencodeSessionsRpcResponseSchema,
-    ListPiSessionsRpcResponseSchema
+    ListPiSessionsRpcResponseSchema,
+    PrepareCursorImportRpcResponseSchema
 } from '@hapi/protocol/apiTypes'
+import type { PrepareCursorImportRpcResponse } from '@hapi/protocol/apiTypes'
 import { ListLocalSessionsRpcResponseSchema } from '@hapi/protocol/localTranscript'
 import type { ListLocalSessionsRpcResponse, LocalSessionFlavor } from '@hapi/protocol/localTranscript'
 import type {
@@ -135,14 +137,13 @@ export class PermissionRequestNotFoundError extends Error {
     }
 }
 
-// Matches on the specific shared message rather than treating any error on
-// the Permission RPC method as "not found" — a future, unrelated throw in
-// handlePermissionResponse's success path should surface as a genuine error,
-// not get relabeled as a stale request.
-function isPermissionRequestNotFoundResponse(response: unknown): boolean {
-    if (!response || typeof response !== 'object') return false
+export class PermissionResponseRejectedError extends Error {}
+
+function assertPermissionResponseAccepted(response: unknown, requestId: string): void {
+    if (!response || typeof response !== 'object') return
     const error = (response as Record<string, unknown>).error
-    return error === PERMISSION_REQUEST_NOT_FOUND_MESSAGE
+    if (error === PERMISSION_REQUEST_NOT_FOUND_MESSAGE) throw new PermissionRequestNotFoundError(requestId)
+    if (typeof error === 'string') throw new PermissionResponseRejectedError(error)
 }
 
 export type RpcCommandResponse = CommandResponse
@@ -207,9 +208,7 @@ export class RpcGateway {
             decision,
             answers
         })
-        if (isPermissionRequestNotFoundResponse(response)) {
-            throw new PermissionRequestNotFoundError(requestId)
-        }
+        assertPermissionResponseAccepted(response, requestId)
     }
 
     async denyPermission(
@@ -222,9 +221,7 @@ export class RpcGateway {
             approved: false,
             decision
         })
-        if (isPermissionRequestNotFoundResponse(response)) {
-            throw new PermissionRequestNotFoundError(requestId)
-        }
+        assertPermissionResponseAccepted(response, requestId)
     }
 
     async abortSession(sessionId: string): Promise<void> {
@@ -351,6 +348,8 @@ export class RpcGateway {
         forkSession?: boolean,
         /** Fresh machine-spawn stub — distinct from reopen existingSessionId. */
         reservedSessionId?: string,
+        /** Claude: resume the spawned child truncated to this entry uuid. */
+        resumeSessionAt?: string,
         // Agent Team context. The runner exports HAPI_TEAM_* env vars so the
         // child CLI can inject team context and register team MCP tools.
         team?: { id: string; name: string; role: string; token?: string }
@@ -391,6 +390,7 @@ export class RpcGateway {
                     copilotAgentMode,
                     startingMode,
                     forkSession: forkSession === true,
+                    resumeSessionAt,
                     ...(team ? { team } : {})
                 },
                 // Allow the runner's startup deadline to settle before the RPC expires.
@@ -750,6 +750,21 @@ export class RpcGateway {
         return ListLocalSessionsRpcResponseSchema.parse(result)
     }
 
+    async prepareCursorImportForMachine(
+        machineId: string,
+        uuid: string,
+        workspacePath?: string | null
+    ): Promise<PrepareCursorImportRpcResponse> {
+        // ACP verify can take tens of seconds; reuse the long list timeout.
+        const result = await this.machineRpc(
+            machineId,
+            RPC_METHODS.PrepareCursorImport,
+            { uuid, workspacePath: workspacePath ?? null },
+            MODEL_LIST_RPC_TIMEOUT_MS
+        )
+        return PrepareCursorImportRpcResponseSchema.parse(result)
+    }
+
     async listCursorModelsForSession(sessionId: string): Promise<RpcListCursorModelsResponse> {
         return await this.sessionRpc(sessionId, RPC_METHODS.ListCursorModels, {}, MODEL_LIST_RPC_TIMEOUT_MS) as RpcListCursorModelsResponse
     }
@@ -838,9 +853,10 @@ export class RpcGateway {
      */
     async steerQueuedMessage(
         sessionId: string,
-        localId: string
+        localId: string,
+        options?: { automatic?: boolean }
     ): Promise<{ steered: boolean; error?: string }> {
-        return await this.sessionRpc(sessionId, RPC_METHODS.SteerQueuedMessage, { localId }) as {
+        return await this.sessionRpc(sessionId, RPC_METHODS.SteerQueuedMessage, { localId, ...options }) as {
             steered: boolean
             error?: string
         }
@@ -910,7 +926,7 @@ export class RpcGateway {
 
     async rewindConversation(
         sessionId: string,
-        params: { messageLocalId: string; opencodeRewind?: import('@hapi/protocol/schemas').OpenCodeRewindOperation }
+        params: { messageLocalId: string; discardedThroughSeq?: number; opencodeRewind?: import('@hapi/protocol/schemas').OpenCodeRewindOperation }
     ): Promise<import('@hapi/protocol/apiTypes').RewindConversationRpcResult> {
         return await this.sessionRpc(
             sessionId,

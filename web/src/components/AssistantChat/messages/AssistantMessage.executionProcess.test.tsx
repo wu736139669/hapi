@@ -28,7 +28,8 @@ vi.mock('@/components/AssistantChat/messages/NotifySummaryText', () => ({
 }))
 
 vi.mock('@/components/AssistantChat/messages/MessageActions', () => ({
-    MessageActions: () => null
+    MessageActions: () => null,
+    isConversationHistoryBlocked: () => false
 }))
 
 const chatContext = {

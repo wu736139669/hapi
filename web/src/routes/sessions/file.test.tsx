@@ -206,17 +206,13 @@ describe('FilePage markdown preview', () => {
         activeContent = encodedHtml
         renderWithProviders()
 
-        const iframe = await screen.findByTitle('HTML preview for index.html')
-        expect(iframe).toHaveAttribute('sandbox', '')
+        const iframe = await screen.findByTitle(htmlPath)
+        expect(iframe).toHaveAttribute('sandbox', 'allow-scripts')
         expect(iframe.getAttribute('srcdoc')).toContain('<h1>Hello HAPI</h1>')
-        expect(iframe.getAttribute('srcdoc')).toContain(
-            '<meta name="viewport" content="width=device-width, initial-scale=1">'
-        )
-        expect(screen.getByText('Preview sandbox · scripts disabled')).toBeInTheDocument()
 
         fireEvent.click(screen.getByRole('button', { name: 'Source' }))
         expect(screen.getByRole('code')).toHaveTextContent(sampleHtml)
-        expect(screen.queryByTitle('HTML preview for index.html')).not.toBeInTheDocument()
+        expect(screen.queryByTitle(htmlPath)).not.toBeInTheDocument()
     })
 
     it('does not show a Git diff error above an HTML preview', async () => {
@@ -228,15 +224,15 @@ describe('FilePage markdown preview', () => {
         }
         renderWithProviders()
 
-        expect(await screen.findByTitle('HTML preview for index.html')).toBeInTheDocument()
+        expect(await screen.findByTitle(htmlPath)).toBeInTheDocument()
         expect(screen.queryByText(/Diff 不可用/)).not.toBeInTheDocument()
         expect(screen.queryByText(/Not a git repository/)).not.toBeInTheDocument()
     })
 
-    it('opens an interactive HTML copy in a new tab with responsive viewport metadata', async () => {
+    it('opens an interactive HTML copy in a new window with sandboxed iframe', async () => {
         activePath = encodeBase64(htmlPath)
         activeContent = encodedHtml
-        const previewDocument = document.implementation.createHTMLDocument('about:blank')
+        const previewDocument = document.implementation.createHTMLDocument('')
         const previewWindow = {
             close: vi.fn(),
             closed: true,
@@ -246,20 +242,14 @@ describe('FilePage markdown preview', () => {
         const openMock = vi.spyOn(window, 'open').mockReturnValue(previewWindow)
         renderWithProviders()
 
-        await screen.findByTitle('HTML preview for index.html')
-        fireEvent.click(screen.getByRole('button', { name: 'Open in new tab' }))
+        await screen.findByTitle(htmlPath)
+        fireEvent.click(screen.getByRole('button', { name: 'Open in new window' }))
 
-        expect(openMock).toHaveBeenCalledWith('about:blank', '_blank')
+        expect(openMock).toHaveBeenCalledWith('', '_blank')
         const frame = previewDocument.querySelector('iframe')
-        const backButton = previewDocument.querySelector('header button')
-        expect(backButton?.textContent).toBe('← Back to HAPI')
-        expect(previewDocument.querySelector('header span')?.textContent).toBe('HTML preview for index.html')
-        expect(frame?.getAttribute('sandbox')).toBe('allow-scripts allow-forms')
-        expect(frame?.getAttribute('referrerpolicy')).toBe('no-referrer')
+        expect(previewDocument.title).toBe('index.html')
+        expect(frame?.getAttribute('sandbox')).toBe('allow-scripts')
         expect(frame?.getAttribute('srcdoc')).toContain('<h1>Hello HAPI</h1>')
-        expect(frame?.getAttribute('srcdoc')).toContain(
-            '<meta name="viewport" content="width=device-width, initial-scale=1">'
-        )
         expect(previewWindow.opener).toBeNull()
         openMock.mockRestore()
     })

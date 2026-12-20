@@ -53,6 +53,16 @@ public struct ChatPipelineResult: Sendable {
     }
 }
 
+public struct ChatPipelineOutput: Equatable, Sendable {
+    public let blocks: [VisibleChatBlock]
+    public let latestUsage: LatestUsage?
+
+    public init(blocks: [VisibleChatBlock], latestUsage: LatestUsage?) {
+        self.blocks = blocks
+        self.latestUsage = latestUsage
+    }
+}
+
 public actor ChatPipeline {
     private struct NormalizeCacheEntry {
         /// The exact row instance the cached result was computed from.
@@ -82,15 +92,34 @@ public actor ChatPipeline {
         ).blocks
     }
 
-    /// Same pipeline with the reducer's latest context usage, used by the
-    /// composer's context meter. `run` stays the blocks-only API for tests and
-    /// callers that do not need usage.
+    /// Runs the full chat projection and surfaces the reducer's latest token
+    /// usage (driving the context-window meter in the chat composer).
+    public func runWithUsage(
+        messages: [WindowMessage],
+        agentState: AgentState?,
+        hasMoreMessages: Bool,
+        directSendLocalIds: Set<String> = []
+    ) -> ChatPipelineOutput {
+        let result = runResult(
+            messages: messages,
+            agentState: agentState,
+            hasMoreMessages: hasMoreMessages,
+            directSendLocalIds: directSendLocalIds
+        )
+        return ChatPipelineOutput(blocks: result.blocks, latestUsage: result.latestUsage)
+    }
+
+    /// Same pipeline with the reducer's latest context usage, goal, and
+    /// transcript model, used by the composer's context meter and goal controls.
+    /// `run` stays the blocks-only API for tests and callers that do not need usage.
     public func runResult(
         messages: [WindowMessage],
         agentState: AgentState?,
         hasMoreMessages: Bool,
         directSendLocalIds: Set<String> = []
     ) -> ChatPipelineResult {
+        let signpost = HapiSignpost.begin("ChatPipelineRun")
+        defer { HapiSignpost.end(signpost) }
         // Composer-owned rows out, except sends the idle agent is about to
         // consume (`ChatInteractor.directSendLocalIds`); duplicate ids keep
         // the first occurrence (merge output cannot contain duplicates —

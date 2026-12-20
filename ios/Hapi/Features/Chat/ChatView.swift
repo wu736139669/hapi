@@ -24,6 +24,8 @@ struct ChatView: View {
     @State private var configOpen = false
     /// Files browser push (toolbar folder, A-M4a).
     @State private var filesOpen = false
+    /// Native CoreText remote terminal push.
+    @State private var terminalOpen = false
     /// File viewer push for `hapi-file://` chat citations (A-M4a).
     @State private var viewerRoute: FileViewerRoute?
     /// Full inventory; the compact drawer lives with the composer below.
@@ -40,10 +42,17 @@ struct ChatView: View {
     @State private var shareModel: SessionShareModel
     /// Full session metadata behind the truncated nav subtitle.
     @State private var sessionInfoOpen = false
+    @State private var contextDetailsOpen = false
+    @State private var todosSheetOpen = false
+    @State private var groupMembersSheetOpen = false
+    @State private var contentSearchOpen = false
+    @Environment(\.openURL) private var openURL
 
     /// Resume/reopen handed back a superseding session id — the host swaps
     /// its navigation entry (HomeView replaces the path element).
     private let onNavigateToSession: ((String) -> Void)?
+    /// User tapped a `/sessions/<id>` citation inside the transcript.
+    private let onOpenLinkedSession: ((String) -> Void)?
     /// One-shot jump carried in by a notification tap, a session-row
     /// attention icon, or a content-search hit. `token` re-fires when the
     /// same session is already open in a split view; the host clears the
@@ -55,6 +64,16 @@ struct ChatView: View {
     /// Kept for the files/viewer pushes (the model owns its own reference).
     private let session: HubSession
     private let sessionId: String
+
+    private var navigableReplacement: String? {
+        // A review can resume the session while its editor still has unsaved text.
+        if filesOpen || viewerRoute != nil,
+           session.diffReview.isSending(sessionId: sessionId)
+            || session.diffReview.currentSessionId(for: sessionId) != sessionId {
+            return nil
+        }
+        return model.supersededSessionId
+    }
 
     /// The iPhone Duo outer screen: 678pt tall, so chrome is kept minimal.
     private var isFoldedOuterScreen: Bool {
@@ -74,6 +93,7 @@ struct ChatView: View {
     init(
         session: HubSession,
         sessionId: String,
+        onOpenLinkedSession: ((String) -> Void)? = nil,
         onNavigateToSession: ((String) -> Void)? = nil,
         openTarget: ChatOpenTarget? = nil,
         openTargetToken: UUID? = nil,
@@ -82,6 +102,7 @@ struct ChatView: View {
         self.init(
             session: session,
             model: ChatModel(session: session, sessionId: sessionId),
+            onOpenLinkedSession: onOpenLinkedSession,
             onNavigateToSession: onNavigateToSession,
             openTarget: openTarget,
             openTargetToken: openTargetToken,
@@ -92,6 +113,7 @@ struct ChatView: View {
     init(
         session: HubSession,
         model: ChatModel,
+        onOpenLinkedSession: ((String) -> Void)? = nil,
         onNavigateToSession: ((String) -> Void)? = nil,
         openTarget: ChatOpenTarget? = nil,
         openTargetToken: UUID? = nil,
@@ -102,6 +124,7 @@ struct ChatView: View {
         _shareModel = State(initialValue: model.makeSessionShareModel())
         self.session = session
         self.sessionId = model.sessionId
+        self.onOpenLinkedSession = onOpenLinkedSession
         self.onNavigateToSession = onNavigateToSession
         self.openTarget = openTarget
         self.openTargetToken = openTargetToken
@@ -114,7 +137,7 @@ struct ChatView: View {
                 initialLoading
             } else if model.loadFailed {
                 loadFailedState
-            } else if model.blocks.isEmpty && !model.hasMore {
+            } else if model.isEmptyBlocks && !model.hasMore {
                 emptyState
                     .task(id: scenePhase == .active ? model.readThroughRevision : nil) {
                         if scenePhase == .active {
@@ -160,46 +183,47 @@ struct ChatView: View {
         // Reconnection must not resize the transcript and trigger its
         // viewport/bottom-follow layout handlers. Keep it below any warning.
         .overlay(alignment: .top) {
-            reconnectNotice
+            ChatReconnectOverlay(model: model)
         }
         .safeAreaInset(edge: .top, spacing: 0) {
-            VStack(spacing: 0) {
-                if let status = model.statusPanelData {
-                    ChatStatusPanelView(
-                        data: status,
-                        onGoalAction: model.canManageGoal ? { action, objective in
-                            model.manageGoal(action: action, objective: objective)
-                        } : nil,
-                        goalActionEnabled: model.canManageGoal
-                    )
-                        .padding(.top, 6)
-                        .padding(.bottom, 2)
-                }
-                warningBanner
-            }
+            ChatTopChrome(model: model)
         }
         // Toast overlays the thread; applying it before the bottom inset
         // anchors it just above the composer instead of on top of it.
         .overlay(alignment: .bottom) {
-            noticeToast
+            ChatNoticeToast(model: model)
         }
         .modifier(RecentPhotoSuggestionOverlay(interactor: model.interactor))
         .safeAreaInset(edge: .bottom, spacing: 0) {
-            bottomComposerDock
+            ChatBottomChrome(
+                model: model,
+                hugsBottomEdge: isFoldedOuterScreen,
+                onOpenSessionInfo: { sessionInfoOpen = true },
+                onOpenTodos: { todosSheetOpen = true },
+                onOpenGroupMembers: { groupMembersSheetOpen = true },
+                onOpenDiff: { filesOpen = true },
+                onOpenPr: { url in openURL(url) },
+                onOpenContextDetails: { contextDetailsOpen = true },
+                onOpenScratchlist: { entry, editing in
+                    scratchlistEntry = entry
+                    scratchlistStartsEditing = editing
+                    scratchlistOpen = true
+                }
+            )
         }
         .modifier(FoldedTitleMinimization(isActive: isFoldedOuterScreen))
-        .modifier(FoldedSystemTitle(
-            isActive: usesSystemTitle,
-            title: model.header.title,
-            subtitle: model.header.subtitle
-        ))
+        .modifier(ChatSystemTitleModifier(model: model, isActive: usesSystemTitle))
         .toolbar {
             // Folded Duo: Back and the actions live in the side bar, so a
             // centered title would float right of an empty gap; the system
             // title (below) sits at the leading margin instead.
             if !usesSystemTitle {
                 ToolbarItem(placement: .principal) {
-                    headerTitle
+                    ChatHeaderTitleView(
+                        model: model,
+                        sessionId: sessionId,
+                        onOpenSessionInfo: { sessionInfoOpen = true }
+                    )
                 }
             }
             // Two icons max (device feedback: a crowded trailing edge
@@ -211,151 +235,108 @@ struct ChatView: View {
                 }
             }
             ToolbarItem(placement: .topBarTrailing) {
-                Menu {
-                    Button {
-                        filesOpen = true
-                    } label: {
-                        Label("Session files", systemImage: "folder")
-                    }
-                    Button {
-                        model.interactor.setComposerDestination(.scratchlist)
-                    } label: {
-                        let count = model.interactor.scratchlistCount
-                        if count > 0 {
-                            Label(
-                                String(format: String(localized: "Scratchlist (%lld)"), Int64(count)),
-                                systemImage: "note.text"
-                            )
-                        } else {
-                            Label("Scratchlist", systemImage: "note.text")
-                        }
-                    }
-                    Divider()
-                    if model.interactor.canForkCurrentConversation {
-                        Button {
-                            forkConfirmOpen = true
-                        } label: {
-                            Label("Fork Conversation", systemImage: "arrow.triangle.branch")
-                        }
-                        .disabled(model.interactor.historyActionPending)
-                    }
-                    if !model.historyPointMessages.isEmpty {
-                        Button {
-                            historyOpen = true
-                        } label: {
-                            Label("Rewind or Fork…", systemImage: "clock.arrow.circlepath")
-                        }
-                    }
-                    Button {
-                        outlineOpen = true
-                    } label: {
-                        Label("Conversation outline", systemImage: "list.bullet.rectangle")
-                    }
-                    Button {
-                        model.setConciseMode(!model.conciseMode)
-                    } label: {
-                        Label(
-                            model.conciseMode ? "Show full details" : "Concise view",
-                            systemImage: model.conciseMode
-                                ? "rectangle.expand.vertical"
-                                : "rectangle.compress.vertical"
-                        )
-                    }
-                    let isMuted = PushCoordinator.shared.isSessionMuted(sessionId)
-                    Button {
-                        PushCoordinator.shared.toggleSessionMuted(sessionId)
-                    } label: {
-                        Label(
-                            isMuted ? "Unmute notifications" : "Mute notifications",
-                            systemImage: isMuted ? "bell" : "bell.slash"
-                        )
-                    }
-                    Button {
-                        model.exportConversation()
-                    } label: {
-                        Label("Export Conversation…", systemImage: "square.and.arrow.up")
-                    }
-                    .disabled(model.isExporting)
-                    Button {
-                        shareOpen = true
-                    } label: {
-                        Label("Share session…", systemImage: "link")
-                    }
-                    Divider()
-                    Button {
+                ChatMoreMenuButton(
+                    model: model,
+                    sessionId: sessionId,
+                    onFindInConversation: { contentSearchOpen = true },
+                    onOpenFiles: { filesOpen = true },
+                    onOpenTerminal: { terminalOpen = true },
+                    onFork: { forkConfirmOpen = true },
+                    onOpenHistory: { historyOpen = true },
+                    onOpenOutline: { outlineOpen = true },
+                    onOpenShare: { shareOpen = true },
+                    onRename: {
                         renameText = model.header.title
                         renameOpen = true
-                    } label: {
-                        Label("Rename…", systemImage: "pencil")
-                    }
-                    Button {
-                        model.copySessionReference()
-                    } label: {
-                        Label("Copy reference", systemImage: "doc.on.doc")
-                    }
-                    Button {
-                        sessionInfoOpen = true
-                    } label: {
-                        Label("Session info", systemImage: "info.circle")
-                    }
-                    // Web `SessionActionMenu`: reopen/delete only for a known
-                    // inactive session; a removal closes this chat.
-                    if model.sessionIsActive == false {
-                        Button {
-                            model.interactor.reopenSession()
-                        } label: {
-                            Label("Reopen", systemImage: "arrow.clockwise")
-                        }
-                        .disabled(model.interactor.sessionOpPending)
-                        Button(role: .destructive) {
-                            deleteOpen = true
-                        } label: {
-                            Label("Delete…", systemImage: "trash")
-                        }
-                        .disabled(model.interactor.sessionOpPending)
-                    }
-                } label: {
-                    Image(systemName: "ellipsis.circle")
-                }
-                .accessibilityLabel("More actions")
+                    },
+                    onOpenSessionInfo: { sessionInfoOpen = true },
+                    onDelete: { deleteOpen = true }
+                )
             }
         }
         .navigationBarTitleDisplayMode(.inline)
-        .focusedSceneValue(\.chatCommands, ChatCommandActions(
-            openSessionSettings: { configOpen = true },
-            openFiles: { filesOpen = true },
-            rename: {
+        .modifier(ChatCommandsModifier(
+            model: model,
+            onOpenSessionSettings: { configOpen = true },
+            onOpenFiles: { filesOpen = true },
+            onOpenTerminal: { terminalOpen = true },
+            onRename: {
                 renameText = model.header.title
                 renameOpen = true
-            },
-            export: model.isExporting ? nil : { model.exportConversation() },
-            stop: model.interactor.composer.canSteer ? { model.interactor.abortSession() } : nil
+            }
         ))
+        .navigationDestination(isPresented: $terminalOpen) {
+            TerminalScreenView(
+                hub: session,
+                sessionId: sessionId,
+                canViewAgentTerminal: model.canViewAgentTerminal,
+                canOpenShellTerminal: model.canOpenShellTerminal,
+                onSendExcerptToChat: { formatted in
+                    model.interactor.setComposerDestination(.chat)
+                    model.interactor.insertComposerText(formatted)
+                    model.interactor.focusComposer()
+                }
+            )
+        }
         .navigationDestination(isPresented: $filesOpen) {
-            FilesView(session: session, sessionId: sessionId)
+            FilesView(session: session, sessionId: sessionId) { prompt in
+                await model.interactor.sendPromptText(prompt)
+            }
+        }
+        .onChange(of: filesOpen) { _, isOpen in
+            if !isOpen { model.refreshGitDiffStats() }
+        }
+        .sheet(isPresented: $contextDetailsOpen) {
+            if let metrics = model.contextMetrics {
+                ContextWindowDetailSheet(
+                    metrics: metrics,
+                    api: session.api,
+                    preferredMachineId: model.sessionMachineId
+                )
+            }
+        }
+        .sheet(isPresented: $contentSearchOpen) {
+            ChatContentSearchSheet(api: session.api, sessionId: sessionId)
+        }
+        .sheet(isPresented: $todosSheetOpen) {
+            SessionTodosSheet(todos: model.todos)
+        }
+        .sheet(isPresented: $groupMembersSheetOpen) {
+            SessionGroupMembersSheet(members: model.groupMembers) { memberId in
+                onOpenLinkedSession?(memberId)
+            }
         }
         .navigationDestination(item: $viewerRoute) { route in
             // A replaced route value must rebuild the screen's @State model
             // (HomeView's chat-push precedent).
-            FileViewerView(session: session, route: route)
-                .id(route)
+            FileViewerView(session: session, route: route) { prompt in
+                await model.interactor.sendPromptText(prompt)
+            }
+            .id(route)
         }
         // Chat markdown citations open the real viewer in full mode with the
         // cited line as a hint chip (replaces the root placeholder alert for
         // this subtree; the destinations above inherit the handler too).
-        .handlesHapiLinks { link in
-            viewerRoute = FileViewerRoute(
-                sessionId: sessionId,
-                path: link.path,
-                mode: .file,
-                line: link.line
-            )
-        }
+        .handlesHapiLinks(
+            openWorkspaceFile: { link in
+                viewerRoute = FileViewerRoute(
+                    sessionId: sessionId,
+                    path: link.path,
+                    mode: .file,
+                    line: link.line
+                )
+            },
+            openSession: onOpenLinkedSession
+        )
         .sheet(isPresented: $sessionInfoOpen) {
             SessionInfoView(
                 header: model.header,
                 sessionId: sessionId,
-                status: headerStatus.label,
+                status: ChatSessionStatus.label(
+                    active: model.header.active,
+                    thinking: model.header.thinking,
+                    reconnecting: model.isReconnecting
+                ).label,
                 api: session.api,
                 latestUsage: model.latestUsage
             )
@@ -454,17 +435,15 @@ struct ChatView: View {
         .environment(\.chatPresentationState, model.presentationState)
         .environment(\.hapiMarkdownCache, model.markdownCache)
         .environment(\.chatInteractions, model.interactor)
-        .onChange(of: model.supersededSessionId) {
-            if let superseding = model.supersededSessionId {
+        .onChange(of: navigableReplacement) { _, superseding in
+            if let superseding {
                 onNavigateToSession?(superseding)
             }
         }
         .onChange(of: scenePhase) {
             if scenePhase != .active { model.resetDisplayedReadReceipt() }
         }
-        .onChange(of: scenePhase == .active && model.followsReadableTail, initial: true) { _, following in
-            model.setTailFollowing(following)
-        }
+        .modifier(ChatTailFollowingSyncModifier(model: model, scenePhase: scenePhase))
         // The screen's own surface. Tool/message inspectors retain separately;
         // closing this chat releases the session pipe and its SSE observer.
         .onAppear { model.retainSurface("chat") }
@@ -496,23 +475,6 @@ struct ChatView: View {
         }
     }
 
-    /// Transient interaction notice (Android snackbar analogue).
-    @ViewBuilder
-    private var noticeToast: some View {
-        if let notice = model.notice {
-            Text(LocalizedNoticeMapper.map(notice))
-                .font(.footnote)
-                .lineLimit(3)
-                .padding(.horizontal, 14)
-                .padding(.vertical, 8)
-                .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                .shadow(radius: 4, y: 2)
-                .padding(.horizontal, 24)
-                .padding(.bottom, 8)
-                .transition(.move(edge: .bottom).combined(with: .opacity))
-        }
-    }
-
     // MARK: - Chrome
 
     @ViewBuilder
@@ -525,153 +487,6 @@ struct ChatView: View {
             )
             .frame(height: 20)
             .allowsHitTesting(false)
-        }
-    }
-
-    private var bottomComposerDock: some View {
-        VStack(spacing: 0) {
-            PendingQuestionsPanel(
-                interactor: model.interactor,
-                requests: model.asyncPendingQuestions,
-                enabled: model.canAnswerPendingRequests,
-                targetRequestID: model.pendingQuestionTargetID,
-                targetToken: model.pendingQuestionTargetToken,
-                onTargetConsumed: { model.clearPendingQuestionTarget() }
-            )
-            QueuedMessagesBarView(interactor: model.interactor)
-            ChatComposerStatusBar(model: model) {
-                sessionInfoOpen = true
-            }
-            ChatComposerView(
-                interactor: model.interactor,
-                dictation: model.dictation,
-                hugsBottomEdge: isFoldedOuterScreen
-            ) { entry, editing in
-                scratchlistEntry = entry
-                scratchlistStartsEditing = editing
-                scratchlistOpen = true
-            }
-        }
-        .background {
-            if theme.hasCustomSkin {
-                LinearGradient(
-                    colors: [.clear, theme.background.opacity(0.90), theme.background],
-                    startPoint: .top,
-                    endPoint: .bottom
-                )
-                .ignoresSafeArea(edges: .bottom)
-                .allowsHitTesting(false)
-            }
-        }
-    }
-
-    private var headerTitleFont: Font {
-        switch theme.skin {
-        case .animePop, .cozyPixel, .forestTales:
-            return .system(.headline, design: .rounded)
-        default:
-            return .headline
-        }
-    }
-
-    private var headerTitle: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            HStack(spacing: 5) {
-                Circle()
-                    .fill(headerStatus.color)
-                    .frame(width: 6, height: 6)
-                Text(model.header.title)
-                    .font(headerTitleFont)
-                    .lineLimit(1)
-                if PushCoordinator.shared.isSessionMuted(sessionId) {
-                    Image(systemName: "bell.slash.fill")
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                        .accessibilityLabel(Text("Notifications muted"))
-                }
-            }
-            .accessibilityElement(children: .combine)
-            .accessibilityLabel(Text(verbatim: "\(model.header.title), \(headerStatus.label)"))
-
-            if model.header.subtitle != nil {
-                HStack(spacing: 4) {
-                    if model.header.flavor != nil {
-                        // Inherits .secondary like the meta text (web:
-                        // currentColor under --app-hint); color variants
-                        // ignore the tint.
-                        AgentFlavorIconView(flavor: model.header.flavor, size: 12)
-                    }
-                    // The subtitle only carries project + machine now, so
-                    // keep both ends readable: the machine stays put while a
-                    // long project name truncates in the middle.
-                    if let project = model.header.project {
-                        Text(project)
-                            .font(.caption2)
-                            .lineLimit(1)
-                            .truncationMode(.middle)
-                    }
-                    if model.header.project != nil, model.header.machine != nil {
-                        Text(verbatim: "·")
-                            .font(.caption2)
-                    }
-                    if let machine = model.header.machine {
-                        Text(machine)
-                            .font(.caption2)
-                            .lineLimit(1)
-                            .layoutPriority(1)
-                    }
-                }
-                .foregroundStyle(.secondary)
-            }
-        }
-        .contentShape(Rectangle())
-        .onTapGesture { sessionInfoOpen = true }
-        .accessibilityHint("Shows full session information")
-    }
-
-    private var headerStatus: (label: String, color: Color) {
-        ChatSessionStatus.label(
-            active: model.header.active,
-            thinking: model.header.thinking,
-            reconnecting: model.isReconnecting
-        )
-    }
-
-    @ViewBuilder
-    private var warningBanner: some View {
-        if let warning = model.warning {
-            HStack(spacing: 8) {
-                Text(LocalizedNoticeMapper.map(warning))
-                    .font(.footnote)
-                    .lineLimit(2)
-                Spacer(minLength: 8)
-                Button("Retry") {
-                    model.retry()
-                }
-                .font(.footnote.weight(.semibold))
-            }
-            .padding(.horizontal, 16)
-            .padding(.vertical, 6)
-            .frame(maxWidth: .infinity)
-            .background(.red.opacity(0.14))
-            .foregroundStyle(.red)
-        }
-    }
-
-    @ViewBuilder
-    private var reconnectNotice: some View {
-        if model.isReconnecting {
-            Text("Live updates interrupted — reconnecting…")
-                .font(.footnote)
-                .multilineTextAlignment(.center)
-                .padding(.horizontal, 14)
-                .padding(.vertical, 8)
-                .foregroundStyle(.orange)
-                .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                .shadow(radius: 4, y: 2)
-                .padding(.horizontal, 16)
-                .padding(.top, 8)
-                .allowsHitTesting(false)
         }
     }
 
@@ -705,6 +520,418 @@ struct ChatView: View {
             Label("No messages yet", systemImage: "bubble.left.and.bubble.right")
         } description: {
             Text("Messages will appear here as the agent works.")
+        }
+    }
+}
+
+/// Isolates top-inset chrome (`ChatStatusPanelView`, `ChatWarningBanner`) so
+/// goal/status updates never invalidate `ChatView.body`.
+private struct ChatTopChrome: View {
+    let model: ChatModel
+
+    var body: some View {
+        VStack(spacing: 0) {
+            if let status = model.statusPanelData {
+                ChatStatusPanelView(
+                    data: status,
+                    onGoalAction: model.canManageGoal ? { action, objective in
+                        model.manageGoal(action: action, objective: objective)
+                    } : nil,
+                    goalActionEnabled: model.canManageGoal
+                )
+                .padding(.top, 6)
+                .padding(.bottom, 2)
+            }
+            ChatWarningBanner(model: model)
+        }
+    }
+}
+
+/// Isolates bottom-inset chrome (`PendingQuestionsPanel`, `ComposerTrackBarView`,
+/// `QueuedMessagesBarView`, `ChatComposerStatusBar`, `ChatComposerView`) so
+/// `hub.sessionStore.sessions`, `todos`, `gitDiffStats`, `primaryPr`,
+/// `contextMetrics`, and `skills` updates never invalidate `ChatView.body`.
+private struct ChatBottomChrome: View {
+    @Environment(\.hapiTheme) private var theme
+    let model: ChatModel
+    let hugsBottomEdge: Bool
+    let onOpenSessionInfo: () -> Void
+    let onOpenTodos: () -> Void
+    let onOpenGroupMembers: () -> Void
+    let onOpenDiff: () -> Void
+    let onOpenPr: (URL) -> Void
+    let onOpenContextDetails: () -> Void
+    let onOpenScratchlist: (ScratchlistEntry?, Bool) -> Void
+
+    var body: some View {
+        let members = model.groupMembers
+        let groupStatus = members.isEmpty
+            ? SessionGroupStatus()
+            : SessionGroups.summarizeMembers(members, isUnread: { _ in false })
+        VStack(spacing: 0) {
+            PendingQuestionsPanel(
+                interactor: model.interactor,
+                requests: model.asyncPendingQuestions,
+                enabled: model.canAnswerPendingRequests,
+                targetRequestID: model.pendingQuestionTargetID,
+                targetToken: model.pendingQuestionTargetToken,
+                onTargetConsumed: { model.clearPendingQuestionTarget() }
+            )
+            ComposerTrackBarView(
+                todos: model.todos,
+                groupMembers: members,
+                groupStatus: groupStatus,
+                diffStats: model.gitDiffStats,
+                primaryPr: model.primaryPr,
+                onOpenTodos: onOpenTodos,
+                onOpenGroupMembers: onOpenGroupMembers,
+                onOpenDiff: onOpenDiff,
+                onOpenPr: onOpenPr
+            )
+            QueuedMessagesBarView(interactor: model.interactor)
+            ChatComposerStatusBar(model: model) {
+                onOpenSessionInfo()
+            }
+            ChatComposerView(
+                interactor: model.interactor,
+                dictation: model.dictation,
+                hugsBottomEdge: hugsBottomEdge,
+                contextMetrics: model.contextMetrics,
+                onOpenContextDetails: onOpenContextDetails,
+                skills: model.skills,
+                onOpenScratchlist: onOpenScratchlist
+            )
+        }
+        .background {
+            if theme.hasCustomSkin {
+                LinearGradient(
+                    colors: [.clear, theme.background.opacity(0.90), theme.background],
+                    startPoint: .top,
+                    endPoint: .bottom
+                )
+                .ignoresSafeArea(edges: .bottom)
+                .allowsHitTesting(false)
+            }
+        }
+    }
+}
+
+private struct ChatHeaderTitleView: View {
+    @Environment(\.hapiTheme) private var theme
+    let model: ChatModel
+    let sessionId: String
+    let onOpenSessionInfo: () -> Void
+
+    private var headerTitleFont: Font {
+        switch theme.skin {
+        case .animePop, .cozyPixel, .forestTales:
+            return .system(.headline, design: .rounded)
+        default:
+            return .headline
+        }
+    }
+
+    var body: some View {
+        let header = model.header
+        let status = ChatSessionStatus.label(
+            active: header.active,
+            thinking: header.thinking,
+            reconnecting: model.isReconnecting
+        )
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: 5) {
+                Circle()
+                    .fill(status.color)
+                    .frame(width: 6, height: 6)
+                Text(header.title)
+                    .font(headerTitleFont)
+                    .lineLimit(1)
+                if PushCoordinator.shared.isSessionMuted(sessionId) {
+                    Image(systemName: "bell.slash.fill")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .accessibilityLabel(Text("Notifications muted"))
+                }
+            }
+            .accessibilityElement(children: .combine)
+            .accessibilityLabel(Text(verbatim: "\(header.title), \(status.label)"))
+
+            if header.subtitle != nil {
+                HStack(spacing: 4) {
+                    if header.flavor != nil {
+                        // Inherits .secondary like the meta text (web:
+                        // currentColor under --app-hint); color variants
+                        // ignore the tint.
+                        AgentFlavorIconView(flavor: header.flavor, size: 12)
+                    }
+                    // The subtitle only carries project + machine now, so
+                    // keep both ends readable: the machine stays put while a
+                    // long project name truncates in the middle.
+                    if let project = header.project {
+                        Text(project)
+                            .font(.caption2)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                    }
+                    if header.project != nil, header.machine != nil {
+                        Text(verbatim: "·")
+                            .font(.caption2)
+                    }
+                    if let machine = header.machine {
+                        Text(machine)
+                            .font(.caption2)
+                            .lineLimit(1)
+                            .layoutPriority(1)
+                    }
+                }
+                .foregroundStyle(.secondary)
+            }
+        }
+        .contentShape(Rectangle())
+        .onTapGesture(perform: onOpenSessionInfo)
+        .accessibilityHint("Shows full session information")
+    }
+}
+
+private struct ChatMoreMenuButton: View {
+    let model: ChatModel
+    let sessionId: String
+    let onFindInConversation: () -> Void
+    let onOpenFiles: () -> Void
+    let onOpenTerminal: () -> Void
+    let onFork: () -> Void
+    let onOpenHistory: () -> Void
+    let onOpenOutline: () -> Void
+    let onOpenShare: () -> Void
+    let onRename: () -> Void
+    let onOpenSessionInfo: () -> Void
+    let onDelete: () -> Void
+
+    var body: some View {
+        Menu {
+            Button(action: onFindInConversation) {
+                Label("Find in Conversation…", systemImage: "magnifyingglass")
+            }
+            Button(action: onOpenFiles) {
+                Label("Session files", systemImage: "folder")
+            }
+            if model.canOpenTerminal {
+                Button(action: onOpenTerminal) {
+                    Label("Terminal", systemImage: "terminal")
+                }
+            }
+            Button {
+                model.interactor.setComposerDestination(.scratchlist)
+            } label: {
+                let count = model.interactor.scratchlistCount
+                if count > 0 {
+                    Label(
+                        String(format: String(localized: "Scratchlist (%lld)"), Int64(count)),
+                        systemImage: "note.text"
+                    )
+                } else {
+                    Label("Scratchlist", systemImage: "note.text")
+                }
+            }
+            Divider()
+            if model.interactor.canForkCurrentConversation {
+                Button(action: onFork) {
+                    Label("Fork Conversation", systemImage: "arrow.triangle.branch")
+                }
+                .disabled(model.interactor.historyActionPending)
+            }
+            if model.hasHistoryPointMessages {
+                Button(action: onOpenHistory) {
+                    Label("Rewind or Fork…", systemImage: "clock.arrow.circlepath")
+                }
+            }
+            Button(action: onOpenOutline) {
+                Label("Conversation outline", systemImage: "list.bullet.rectangle")
+            }
+            Button {
+                model.setConciseMode(!model.conciseMode)
+            } label: {
+                Label(
+                    model.conciseMode ? "Show full details" : "Concise view",
+                    systemImage: model.conciseMode
+                        ? "rectangle.expand.vertical"
+                        : "rectangle.compress.vertical"
+                )
+            }
+            let isMuted = PushCoordinator.shared.isSessionMuted(sessionId)
+            Button {
+                PushCoordinator.shared.toggleSessionMuted(sessionId)
+            } label: {
+                Label(
+                    isMuted ? "Unmute notifications" : "Mute notifications",
+                    systemImage: isMuted ? "bell" : "bell.slash"
+                )
+            }
+            Button {
+                model.exportConversation()
+            } label: {
+                Label("Export Conversation…", systemImage: "square.and.arrow.up")
+            }
+            .disabled(model.isExporting)
+            Button(action: onOpenShare) {
+                Label("Share session…", systemImage: "link")
+            }
+            Divider()
+            Button(action: onRename) {
+                Label("Rename…", systemImage: "pencil")
+            }
+            Button {
+                model.copySessionReference()
+            } label: {
+                Label("Copy reference", systemImage: "doc.on.doc")
+            }
+            Button(action: onOpenSessionInfo) {
+                Label("Session info", systemImage: "info.circle")
+            }
+            if model.showsTranslateInputToggle {
+                // Web `SessionActionMenu` translate item: the label
+                // names the action the tap performs.
+                let enabled = model.interactor.translateInputEnabled
+                Button {
+                    model.interactor.setTranslateInput(!enabled)
+                } label: {
+                    if enabled {
+                        Label("Stop translating my messages", systemImage: "translate")
+                    } else {
+                        Label("Translate my messages to English", systemImage: "translate")
+                    }
+                }
+            }
+            // Web `SessionActionMenu`: reopen/delete only for a known
+            // inactive session; a removal closes this chat.
+            if model.sessionIsActive == false {
+                Button {
+                    model.interactor.reopenSession()
+                } label: {
+                    Label("Reopen", systemImage: "arrow.clockwise")
+                }
+                .disabled(model.interactor.sessionOpPending)
+                Button(role: .destructive, action: onDelete) {
+                    Label("Delete…", systemImage: "trash")
+                }
+                .disabled(model.interactor.sessionOpPending)
+            }
+        } label: {
+            Image(systemName: "ellipsis.circle")
+        }
+        .accessibilityLabel("More actions")
+    }
+}
+
+private struct ChatNoticeToast: View {
+    let model: ChatModel
+
+    var body: some View {
+        if let notice = model.notice {
+            Text(LocalizedNoticeMapper.map(notice))
+                .font(.footnote)
+                .lineLimit(3)
+                .padding(.horizontal, 14)
+                .padding(.vertical, 8)
+                .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                .shadow(radius: 4, y: 2)
+                .padding(.horizontal, 24)
+                .padding(.bottom, 8)
+                .transition(.move(edge: .bottom).combined(with: .opacity))
+        }
+    }
+}
+
+private struct ChatWarningBanner: View {
+    let model: ChatModel
+
+    var body: some View {
+        if let warning = model.warning {
+            HStack(spacing: 8) {
+                Text(LocalizedNoticeMapper.map(warning))
+                    .font(.footnote)
+                    .lineLimit(2)
+                Spacer(minLength: 8)
+                Button("Retry") {
+                    model.retry()
+                }
+                .font(.footnote.weight(.semibold))
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 6)
+            .frame(maxWidth: .infinity)
+            .background(.red.opacity(0.14))
+            .foregroundStyle(.red)
+        }
+    }
+}
+
+private struct ChatReconnectOverlay: View {
+    let model: ChatModel
+
+    var body: some View {
+        if model.isReconnecting {
+            Text("Live updates interrupted — reconnecting…")
+                .font(.footnote)
+                .multilineTextAlignment(.center)
+                .padding(.horizontal, 14)
+                .padding(.vertical, 8)
+                .foregroundStyle(.orange)
+                .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                .shadow(radius: 4, y: 2)
+                .padding(.horizontal, 16)
+                .padding(.top, 8)
+                .allowsHitTesting(false)
+        }
+    }
+}
+
+private struct ChatSystemTitleModifier: ViewModifier {
+    let model: ChatModel
+    let isActive: Bool
+
+    func body(content: Content) -> some View {
+        if isActive {
+            let header = model.header
+            content.modifier(FoldedSystemTitle(
+                isActive: true,
+                title: header.title,
+                subtitle: header.subtitle
+            ))
+        } else {
+            content.modifier(FoldedSystemTitle(isActive: false, title: "", subtitle: nil))
+        }
+    }
+}
+
+private struct ChatCommandsModifier: ViewModifier {
+    let model: ChatModel
+    let onOpenSessionSettings: () -> Void
+    let onOpenFiles: () -> Void
+    let onOpenTerminal: () -> Void
+    let onRename: () -> Void
+
+    func body(content: Content) -> some View {
+        content.focusedSceneValue(\.chatCommands, ChatCommandActions(
+            openSessionSettings: onOpenSessionSettings,
+            openFiles: onOpenFiles,
+            openTerminal: model.canOpenTerminal ? onOpenTerminal : nil,
+            rename: onRename,
+            export: model.isExporting ? nil : { model.exportConversation() },
+            stop: model.interactor.composer.canSteer ? { model.interactor.abortSession() } : nil
+        ))
+    }
+}
+
+/// Isolates `followsReadableTail` observation so starting/stopping a scroll
+/// gesture never invalidates `ChatView.body`.
+private struct ChatTailFollowingSyncModifier: ViewModifier {
+    let model: ChatModel
+    let scenePhase: ScenePhase
+
+    func body(content: Content) -> some View {
+        content.onChange(of: scenePhase == .active && model.followsReadableTail, initial: true) { _, following in
+            model.setTailFollowing(following)
         }
     }
 }
@@ -834,9 +1061,11 @@ private struct ConversationHistorySheet: View {
 
     private func row(_ message: UserTextBlock) -> some View {
         let actions = model.interactor.historyActions(forMessageLocalId: message.localId)
+        // A translated prompt is listed as the user typed it (bubble default).
+        let text = message.translatedFrom ?? message.text
         return HStack(alignment: .top, spacing: 12) {
             VStack(alignment: .leading, spacing: 4) {
-                Text(verbatim: message.text.isEmpty ? " " : message.text)
+                Text(verbatim: text.isEmpty ? " " : text)
                     .lineLimit(3)
                 Text(verbatim: Date(timeIntervalSince1970: Double(message.createdAt) / 1000)
                     .formatted(date: .abbreviated, time: .shortened))

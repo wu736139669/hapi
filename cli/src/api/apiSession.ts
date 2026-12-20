@@ -141,6 +141,7 @@ export { SESSION_KEEP_ALIVE_INTERVAL_MS }
 const MAX_PENDING_DROPPABLE_EVENTS = 256
 const MATERIALIZATION_RETRY_MIN_MS = 1_000
 const MATERIALIZATION_RETRY_MAX_MS = 30_000
+const UPDATE_METADATA_ACK_TIMEOUT_MS = 5_000
 
 function isTransientMaterializationError(error: unknown): boolean {
     if (!axios.isAxiosError(error)) {
@@ -188,8 +189,11 @@ function hasSameJsonValue(left: unknown, right: unknown): boolean {
 }
 
 export class ApiSessionClient extends EventEmitter {
-    private reconnectHandler: (() => void) | null = null
-    onReconnect(handler: (() => void) | null): void { this.reconnectHandler = handler }
+    private reconnectHandler: ((metadataRefreshed?: boolean) => void) | null = null
+    onReconnect(handler: ((metadataRefreshed?: boolean) => void) | null): void { this.reconnectHandler = handler }
+    private metadataAppliedHandler: (() => void) | null = null
+    /** Runs after every applied metadata snapshot: remote update, update ack, refresh, materialization. */
+    onMetadataApplied(handler: (() => void) | null): void { this.metadataAppliedHandler = handler }
     async syncCodexHistory(threadId: string, commit?: CodexHistorySyncRequest['commit']): Promise<CodexHistoryState> {
         if (!this.socket.connected) throw new Error('Hub disconnected during history synchronization')
         const response: unknown = await this.socket.timeout(15_000).emitWithAck('codex-history-sync', { sid: this.sessionId, threadId, ...(commit ? { commit } : {}) })
@@ -224,6 +228,8 @@ export class ApiSessionClient extends EventEmitter {
     private retryQueuedMessageCallback: ((localId: string) => boolean | Promise<boolean>) | null = null
     private readonly incomingFilter = new IncomingMessageFilter()
     private reconciledRewindOperationId: string | undefined
+    // truncateFromLocalId of the Claude rewind intent last seen in metadata.
+    private observedClaudeRewindId: string | undefined
     private incomingCursorEpoch = 0
     private pendingRewindBackfill: { operationId: string; epoch: number; afterSeq: number } | null = null
     private rewindBackfillScheduled = false
@@ -232,6 +238,13 @@ export class ApiSessionClient extends EventEmitter {
     private hasConnectedOnce = false
     // Replayed on (re)connect: a volatile heartbeat sent while disconnected is dropped (#2053).
     private latestKeepAlive: Omit<Parameters<ClientToServerEvents['session-alive']>[0], 'sid' | 'time'> | null = null
+    /**
+     * Set once session-end is sent. The hub marks a session active on every
+     * session-alive, so nothing may send one afterwards: not a late heartbeat,
+     * and not the reconnect handler, which runs right after socket.io flushes
+     * a session-end buffered while offline.
+     */
+    private sessionEnded = false
     readonly rpcHandlerManager: RpcHandlerManager
     private readonly terminalManager: TerminalManager
     private agentTerminalResize: ((cols: number, rows: number) => void) | null = null
@@ -336,15 +349,22 @@ export class ApiSessionClient extends EventEmitter {
             // Hub may have archived while we were offline (KillSession miss +
             // no live update-session). On reconnect, reconcile metadata before
             // message backfill so hub-archived can stop reconnect immortality (#1910).
+            let metadataRefreshed = false
             const afterMeta = isReconnect
-                ? this.refreshMetadata()
+                ? this.refreshMetadata().then((refreshed) => { metadataRefreshed = refreshed })
                 : Promise.resolve()
             void afterMeta.finally(() => {
+                if (isReconnect && this.observedClaudeRewindId !== undefined) {
+                    this.armRewindBackfill(`claude:${this.observedClaudeRewindId}`)
+                }
                 void this.backfillIfNeeded()
+if (isReconnect) {
+                    this.reconnectHandler?.(metadataRefreshed)
+                }
                 if (this.state === 'active' && this.allowReconnect) this.emit('connected')
             })
             this.hasConnectedOnce = true
-            this.reconnectHandler?.()
+            if (this.sessionEnded) return
             this.socket.emit('session-alive', {
                 sid: this.sessionId,
                 time: Date.now(),
@@ -536,6 +556,11 @@ export class ApiSessionClient extends EventEmitter {
         return this.metadata
     }
 
+    /** The latest agent state this client holds (stored state right after a resume). */
+    getAgentStateSnapshot(): AgentState | null {
+        return this.agentState
+    }
+
     isPending(): boolean {
         return this.state === 'pending' || this.state === 'materializing'
     }
@@ -604,6 +629,7 @@ export class ApiSessionClient extends EventEmitter {
                 this.agentState = materialized.agentState
                 this.agentStateVersion = materialized.agentStateVersion
                 this.state = 'active'
+                this.metadataAppliedHandler?.()
 
                 if (shouldSyncMetadata && latestMetadata) {
                     this.updateMetadata(() => latestMetadata)
@@ -845,6 +871,7 @@ export class ApiSessionClient extends EventEmitter {
     }
 
     private reconcileCommittedRewindCursor(metadata: Metadata | null): void {
+        this.reconcileClaudeRewindCursor(metadata?.claudeRewind?.truncateFromLocalId)
         const operation = metadata?.opencodeRewind
         if (operation?.phase !== 'committed') {
             this.scheduleRewindBackfill()
@@ -855,19 +882,37 @@ export class ApiSessionClient extends EventEmitter {
         // metadata for the committed tombstone must not rewind later deliveries.
         if (operation.operationId !== this.reconciledRewindOperationId) {
             this.reconciledRewindOperationId = operation.operationId
-            // Invocation order can remove rows below the boundary's insertion
-            // seq too. New inputs may reuse those slots, so rescan from zero.
-            this.incomingFilter.rewindCursor(0)
-            // A newer rewind cannot retire an earlier, still-unscanned prefix.
-            const previousFloor = this.pendingRewindBackfill?.afterSeq
-            const cursor = this.incomingFilter.cursorSeq()
-            const afterSeq = previousFloor === undefined ? cursor : Math.min(previousFloor, cursor ?? previousFloor)
-            this.incomingCursorEpoch += 1
-            this.pendingRewindBackfill = afterSeq === null ? null : {
-                operationId: operation.operationId, epoch: this.incomingCursorEpoch, afterSeq
-            }
+            this.armRewindBackfill(operation.operationId)
         }
         this.scheduleRewindBackfill()
+    }
+
+    /**
+     * Claude rewind truncates the Hub tail at RPC success while the intent is
+     * already in metadata, and the native restart keeps this client (and its
+     * cursor). Rescan from zero once the intent is gone (native branch proven,
+     * so Hub truncation is certain) and on each reconnect while it is pending.
+     */
+    private reconcileClaudeRewindCursor(intentId: string | undefined): void {
+        const previous = this.observedClaudeRewindId
+        this.observedClaudeRewindId = intentId
+        if (previous !== undefined && intentId === undefined) {
+            this.armRewindBackfill(`claude:${previous}`)
+        }
+    }
+
+    private armRewindBackfill(operationId: string): void {
+        // Invocation order can remove rows below the boundary's insertion
+        // seq too. New inputs may reuse those slots, so rescan from zero.
+        this.incomingFilter.rewindCursor(0)
+        // A newer rewind cannot retire an earlier, still-unscanned prefix.
+        const previousFloor = this.pendingRewindBackfill?.afterSeq
+        const cursor = this.incomingFilter.cursorSeq()
+        const afterSeq = previousFloor === undefined ? cursor : Math.min(previousFloor, cursor ?? previousFloor)
+        this.incomingCursorEpoch += 1
+        this.pendingRewindBackfill = afterSeq === null ? null : {
+            operationId, epoch: this.incomingCursorEpoch, afterSeq
+        }
     }
 
     private scheduleRewindBackfill(): void {
@@ -914,6 +959,7 @@ export class ApiSessionClient extends EventEmitter {
             && parsed.data.archivedBy === 'hub') {
             this.noteHubArchived()
         }
+        this.metadataAppliedHandler?.()
     }
 
     private noteHubArchived(): void {
@@ -949,6 +995,16 @@ export class ApiSessionClient extends EventEmitter {
                     timeout: 15_000
                 }
             )
+            // Keep process-wide hub prefs in sync with live GET fields (same as ApiClient.getSession).
+            const policy = response.data?.agentTitlePolicy
+            if (policy === 'name_once' || policy === 'allow_rename') {
+                const { applyHubAgentTitlePolicy } = await import('@/modules/common/agentTitlePolicy')
+                applyHubAgentTitlePolicy(policy)
+            }
+            if (typeof response.data?.sessionSummaryContract === 'boolean') {
+                const { applyHubSessionSummaryContract } = await import('@/modules/common/sessionSummaryInstruction')
+                applyHubSessionSummaryContract(response.data.sessionSummaryContract)
+            }
             const session = response.data?.session
             if (!session || typeof session.metadataVersion !== 'number') return false
             if (session.metadata !== null && !MetadataSchema.safeParse(session.metadata).success) return false
@@ -1099,7 +1155,14 @@ export class ApiSessionClient extends EventEmitter {
         await this.backfillInFlight
     }
 
-    sendClaudeSessionMessage(body: RawJSONLines): void {
+    /**
+     * Project a Claude transcript row to the hub.
+     * @param opts.nativeChainIds When true, copy uuid/parentUuid into message
+     *   meta for cold resume (#2853). Only pass for rows read from Claude's
+     *   native JSONL — SDK-converted rows use generated IDs that must not be
+     *   stored as native chain identity.
+     */
+    sendClaudeSessionMessage(body: RawJSONLines, opts?: { nativeChainIds?: boolean }): void {
         let content: MessageContent
         // Preserve transcript time for agent output and genuine local input.
         // Replaying a historical user row must not promote the session as if
@@ -1121,7 +1184,18 @@ export class ApiSessionClient extends EventEmitter {
                 },
                 meta: {
                     sentFrom: 'cli',
-                    ...(isTranscriptEcho ? { isTranscriptEcho: true } : {})
+                    ...(isTranscriptEcho ? { isTranscriptEcho: true } : {}),
+                    // Declared on MessageMetaSchema — Zod would strip undeclared keys.
+                    ...(opts?.nativeChainIds === true && typeof body.uuid === 'string'
+                        ? { uuid: body.uuid }
+                        : {}),
+                    ...(opts?.nativeChainIds === true && 'parentUuid' in body
+                        ? {
+                            parentUuid: typeof body.parentUuid === 'string'
+                                ? body.parentUuid
+                                : null
+                        }
+                        : {})
                 }
             }
         } else {
@@ -1305,6 +1379,8 @@ export class ApiSessionClient extends EventEmitter {
     } | {
         type: 'message'
         message: string
+        /** Pi extension custom message: web renders a labelled card; older web shows plain text. */
+        customType?: string
     } | {
         type: 'error'
         message: string
@@ -1454,7 +1530,7 @@ export class ApiSessionClient extends EventEmitter {
         }
     ): void {
         this.latestKeepAlive = { thinking, mode, ...(runtime ?? {}) }
-        if (this.state !== 'active' || !this.socket.connected) {
+        if (this.sessionEnded || this.state !== 'active' || !this.socket.connected) {
             return
         }
         this.socket.volatile.emit('session-alive', {
@@ -1474,7 +1550,10 @@ export class ApiSessionClient extends EventEmitter {
         }, 'droppable')
     }
 
-    emitMessagesConsumed(localIds: string[], options?: { clearQueuedThinkingGrace?: boolean; steered?: boolean }): void {
+    emitMessagesConsumed(
+        localIds: string[],
+        options?: { clearQueuedThinkingGrace?: boolean; steered?: boolean; maintenance?: boolean }
+    ): void {
         if (localIds.length === 0) return
         // `clearQueuedThinkingGrace` is an opt-in signal for the hub to drop
         // the 15s queued-thinking grace immediately. Only synchronous handlers
@@ -1482,11 +1561,15 @@ export class ApiSessionClient extends EventEmitter {
         // inside `onUserMessage`) should set it — normal queue drains still
         // need the grace so the spinner doesn't flicker between drain and
         // backend.prompt start.
+        // `maintenance` is a separate axis from the grace: it says this
+        // acknowledgement consumed a COMMAND rather than delivering a prompt,
+        // so the hub must not read it as an answer to a blocked report (#1717).
         const payload: {
             sid: string
             localIds: string[]
             clearQueuedThinkingGrace?: boolean
             steered?: boolean
+            maintenance?: boolean
         } = {
             sid: this.sessionId,
             localIds
@@ -1496,6 +1579,9 @@ export class ApiSessionClient extends EventEmitter {
         }
         if (options?.steered) {
             payload.steered = true
+        }
+        if (options?.maintenance) {
+            payload.maintenance = true
         }
         this.emitOrQueue(() => this.socket.emit('messages-consumed', payload))
     }
@@ -1530,12 +1616,36 @@ export class ApiSessionClient extends EventEmitter {
             if (options?.preserveUploads) preserveUploadDirOnExit(this.sessionId)
             else void cleanupUploadDir(this.sessionId)
         }
+        this.sessionEnded = true
         this.emitOrQueue(() => {
             this.socket.emit('session-end', { sid: this.sessionId, time: Date.now(), reason })
         })
     }
 
-    updateMetadata(handler: (metadata: Metadata) => Metadata): void {
+    /**
+     * Stamp metadata.waiting for externally blocked work (#2020 / #2616).
+     * Prefer MCP `session_waiting` action=set from agent turns; this helper
+     * is the same versioned update-metadata path for launchers/scripts.
+     */
+    setWaiting(reason?: string, options?: { signal?: AbortSignal }): void {
+        const trimmed = reason?.trim()
+        this.updateMetadata((metadata) => ({
+            ...metadata,
+            waiting: {
+                since: Date.now(),
+                ...(trimmed ? { reason: trimmed } : {}),
+            },
+        }), options)
+    }
+
+    /** Clear metadata.waiting when an external wait ends or is cancelled. */
+    clearWaiting(options?: { signal?: AbortSignal }): void {
+        this.updateMetadata((metadata) => ({ ...metadata, waiting: null }), options)
+    }
+
+    updateMetadata(handler: (metadata: Metadata) => Metadata, options?: { signal?: AbortSignal }): void {
+        const signal = options?.signal
+        if (signal?.aborted) return
         if (this.state !== 'active') {
             if (this.state === 'closed') return
             const current = this.metadata ?? ({} as Metadata)
@@ -1547,6 +1657,7 @@ export class ApiSessionClient extends EventEmitter {
         }
         this.metadataLock.inLock(async () => {
             await backoff(async () => {
+                if (signal?.aborted || this.isClosed()) return
                 // #1911 M1 criterion 6: hub-archived → EXIT (same as applyRemoteMetadata).
                 if (this.metadata?.lifecycleState === 'archived' && this.metadata.archivedBy === 'hub') {
                     this.noteHubArchived()
@@ -1556,12 +1667,22 @@ export class ApiSessionClient extends EventEmitter {
 
                 const current = this.metadata ?? ({} as Metadata)
                 const updated = handler(current)
+                if (!this.socket.connected) {
+                    throw new Error('Socket not connected')
+                }
 
-                const answer = await this.socket.emitWithAck('update-metadata', {
-                    sid: this.sessionId,
-                    expectedVersion: this.metadataVersion,
-                    metadata: updated
-                }) as unknown
+                let answer: unknown
+                try {
+                    answer = await this.socket.timeout(UPDATE_METADATA_ACK_TIMEOUT_MS).emitWithAck('update-metadata', {
+                        sid: this.sessionId,
+                        expectedVersion: this.metadataVersion,
+                        metadata: updated
+                    })
+                } catch (error) {
+                    if (signal?.aborted || this.isClosed()) return
+                    throw error
+                }
+                if (signal?.aborted || this.isClosed()) return
 
                 try {
                     applyVersionedAck(answer, {
@@ -1613,6 +1734,7 @@ export class ApiSessionClient extends EventEmitter {
                     this.noteHubArchived()
                     return
                 }
+                this.metadataAppliedHandler?.()
             })
         })
     }

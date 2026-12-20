@@ -226,12 +226,19 @@ export default defineConfig({
             },
             injectManifest: {
                 globPatterns: ['**/*.{js,css,html,ico,png,svg,woff,woff2}'],
+                // KaTeX fonts keep their stable filenames across releases, so
+                // they must NOT match the default dontCacheBustURLsMatching
+                // (/^assets\//): Workbox then gives each font a content-hash
+                // revision, and a same-named font that changed after an
+                // upgrade gets a new precache key that refreshes existing
+                // installations instead of surviving worker updates forever.
+                dontCacheBustURLsMatching: /^assets\/(?!fonts\/)/,
                 // Optional syntax grammars are cached after use, not during PWA installation.
                 globIgnores: ['**/shiki-*.js'],
                 // The SPA entry contains the complete multi-agent control surface.
-                // Keep it available offline after adding Pi history import instead
-                // of silently dropping the entry chunk from the PWA precache.
-                maximumFileSizeToCacheInBytes: 3 * 1024 * 1024
+                // Keep it available offline after merging upstream + local features
+                // instead of silently dropping the entry chunk from the PWA precache.
+                maximumFileSizeToCacheInBytes: 5 * 1024 * 1024
             },
             devOptions: {
                 enabled: true,

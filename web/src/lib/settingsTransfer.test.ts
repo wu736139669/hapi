@@ -1,6 +1,7 @@
 import { readdirSync, readFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { beforeEach, describe, expect, it } from 'vitest'
+import { CHAT_SHORTCUTS_STORAGE_KEY, DEFAULT_CHAT_SHORTCUTS } from './chatShortcuts'
 import { exportSettings, importSettings, SETTINGS_STORAGE_KEYS } from './settingsTransfer'
 
 /**
@@ -39,6 +40,9 @@ const NOT_SETTINGS_KEYS = new Set([
     'hapi:queued-edit-recovery',
     'hapi:message-window:v2:',
     // Transient UI state and filters
+    'hapi.closed-projects.v1:',
+    'hapi.open-session-groups.v1:',
+    'hapi.dissolve-unconfirmed.v1:',
     'hapi-dir-scroll-',
     'hapi-dir-expanded-',
     'hapi-file-candidate',
@@ -56,11 +60,16 @@ const NOT_SETTINGS_KEYS = new Set([
     // Not storage keys: event names, CSS class names, and the export file format tag
     'hapi-web-settings',
     'hapi-appearance-skin-change',
+    'hapi-chat-shortcuts-change',
     'hapi-session-list-toolbar-change',
     'hapi-composer-shell',
     'hapi-skin-composer',
     'hapi-new-session',
     'hapi-session-chat',
+    'hapi-session-list',
+    'hapi-session-compact',
+    'hapi-session-group-header',
+    'hapi-sessions-empty-icon',
     'hapi-color-theme-change',
     'hapi-composer-toolbar-layout-change',
     'hapi-session-preview-limit-changed',
@@ -131,5 +140,16 @@ describe('settings export/import', () => {
         expect(() => importSettings('{"format":"hapi-web-settings","version":2,"settings":{}}')).toThrow()
         expect(() => importSettings('not json')).toThrow()
         expect(localStorage.getItem('hapi-appearance')).toBe('dark')
+    })
+
+    it('round-trips custom chat shortcuts', () => {
+        const shortcuts = JSON.stringify({ ...DEFAULT_CHAT_SHORTCUTS, permission: null, effort: 'shift+Tab' })
+        localStorage.setItem(CHAT_SHORTCUTS_STORAGE_KEY, shortcuts)
+        const file = exportSettings()
+        expect(file.settings[CHAT_SHORTCUTS_STORAGE_KEY]).toBe(shortcuts)
+
+        localStorage.clear()
+        expect(importSettings(JSON.stringify(file))).toBe(1)
+        expect(localStorage.getItem(CHAT_SHORTCUTS_STORAGE_KEY)).toBe(shortcuts)
     })
 })

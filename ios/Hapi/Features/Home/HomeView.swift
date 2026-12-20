@@ -31,6 +31,7 @@ struct HomeView: View {
     @State private var listModel: SessionListModel
     @State private var showNewSession = false
     @State private var newSessionSeed: NewSessionSeed?
+    @State private var showImportSession = false
     @State private var showSettings = false
     @State private var path: [String] = []
     @State private var tabletNavigation = SessionNavigationState()
@@ -120,7 +121,11 @@ struct HomeView: View {
             NewSessionView(
                 session: session,
                 initialMachineId: newSessionSeed?.machineId,
-                initialDirectory: newSessionSeed?.directory
+                initialDirectory: newSessionSeed?.directory,
+                onImportLocalSession: {
+                    showNewSession = false
+                    showImportSession = true
+                }
             ) { sessionId in
                 // Navigate-replace: drop the sheet, push the fresh chat.
                 showNewSession = false
@@ -129,6 +134,13 @@ struct HomeView: View {
             .id(newSessionPresentationID)
             .macSheetSizing()
             .hapiSheetAppearance()
+        }
+        .sheet(isPresented: $showImportSession) {
+            ImportLocalSessionSheet(session: session) { sessionId in
+                showImportSession = false
+                openSession(sessionId)
+            }
+            .macSheetSizing()
         }
         .sheet(isPresented: $showSettings) {
             SettingsView(session: session) { sessionId in
@@ -156,9 +168,9 @@ struct HomeView: View {
         tabletNavigation.columnVisibility = tabletNavigation.columnVisibility == .detailOnly ? .all : .detailOnly
     }
 
-    /// Steps through the list as shown (filters and search applied).
+    /// Steps through the list as shown (filters, search and expanded groups applied).
     private func selectAdjacentSession(_ offset: Int) {
-        let ids = listModel.rows.map(\.id)
+        let ids = listModel.displayedSessionIds
         guard !ids.isEmpty else { return }
         let target: Int
         if let current = tabletNavigation.selectedSessionId, let index = ids.firstIndex(of: current) {
@@ -175,7 +187,11 @@ struct HomeView: View {
             if let failedHub = model.authFailureNotice {
                 authFailureBanner(failedHub: failedHub)
             }
-            connectionNotice
+            HomeConnectionNoticeContainer(
+                session: session,
+                listModel: listModel,
+                showsTransientStatus: connectionStatusRevealed && !subtitleCarriesConnectionStatus
+            )
             SessionListView(model: listModel, selection: usesSplitNavigation ? Binding(
                 get: { tabletNavigation.selectedSessionId },
                 // Native list deselection (e.g. a filter hides the row) is
@@ -194,8 +210,12 @@ struct HomeView: View {
             try? await Task.sleep(for: connectionRevealDelay)
             if !Task.isCancelled { connectionStatusRevealed = true }
         }
-        .modifier(ConnectionSubtitle(message: subtitleCarriesConnectionStatus
-            ? connectionNotice.transientMessage(revealed: connectionStatusRevealed) : nil))
+        .modifier(HomeConnectionSubtitleModifier(
+            session: session,
+            listModel: listModel,
+            isEnabled: subtitleCarriesConnectionStatus,
+            revealed: connectionStatusRevealed
+        ))
         .onChange(of: tabletNavigation.selectedSessionId, initial: true) { _, sessionId in
             listModel.selectedSessionId = sessionId
         }
@@ -226,25 +246,16 @@ struct HomeView: View {
                 }
                 .accessibilityLabel("Search sessions")
             }
-            if listModel.showsFilterMenu {
-                // Beside Settings when the system sidebar toggle shares the
-                // trailing edge, so the icons do not bunch up.
-                ToolbarItem(placement: showsSideBySide ? .topBarLeading : .topBarTrailing) {
-                    SessionFilterMenu(model: listModel)
-                }
-            }
+            // Beside Settings when the system sidebar toggle shares the
+            // trailing edge, so the icons do not bunch up. Isolated in a
+            // `ToolbarContent` scope so session-store updates never invalidate
+            // `HomeView.body` and empty lists omit the item completely.
+            HomeFilterToolbarContent(
+                model: listModel,
+                placement: showsSideBySide ? .topBarLeading : .topBarTrailing
+            )
             ToolbarItem(placement: .topBarTrailing) { newSessionButton }
         }
-    }
-
-    private var connectionNotice: SessionConnectionNotice {
-        SessionConnectionNotice(
-            state: session.connectionState,
-            showsCachedSessions: listModel.isOffline && listModel.hasLoaded,
-            lastRefreshedAt: listModel.lastRefreshedAt,
-            showsTransientStatus: connectionStatusRevealed && !subtitleCarriesConnectionStatus,
-            onRetry: { Task { await listModel.refresh() } }
-        )
     }
 
     /// iOS 26 puts transient status under the inline title (Mail-style), so
@@ -371,8 +382,11 @@ struct HomeView: View {
         }
         if usesSplitNavigation {
             tabletNavigation.open(sessionId)
-        } else if path.last != sessionId {
-            path.append(sessionId)
+        } else {
+            listModel.openMemberListIfNeeded(forSessionId: sessionId)
+            if path.last != sessionId {
+                path.append(sessionId)
+            }
         }
     }
 
@@ -390,7 +404,9 @@ struct HomeView: View {
         return ChatView(
             session: session,
             sessionId: sessionId,
+            onOpenLinkedSession: { linkedId in openSession(linkedId) },
             onNavigateToSession: { superseding in
+                listModel.moveLeaderState(from: sessionId, to: superseding)
                 if usesSplitNavigation {
                     tabletNavigation.supersede(sessionId, with: superseding)
                 } else if let last = path.indices.last, path[last] == sessionId {
@@ -530,14 +546,81 @@ struct SessionConnectionNotice: View {
     }
 
     private func relativeAge(of date: Date, now: Date) -> String {
-        let formatter = RelativeDateTimeFormatter()
-        formatter.locale = locale
-        formatter.dateTimeStyle = .named
-        return formatter.localizedString(for: date, relativeTo: now)
+        CachedRelativeDateTimeFormatter.string(for: date, relativeTo: now, locale: locale)
     }
 
     private var attentionColor: Color {
         theme.isDark ? theme.warning : Color(hex: 0x9A6700)
+    }
+}
+
+@MainActor
+private enum CachedRelativeDateTimeFormatter {
+    private static var cachedLocale: Locale?
+    private static let formatter: RelativeDateTimeFormatter = {
+        let value = RelativeDateTimeFormatter()
+        value.dateTimeStyle = .named
+        return value
+    }()
+
+    static func string(for date: Date, relativeTo now: Date, locale: Locale) -> String {
+        if cachedLocale != locale {
+            cachedLocale = locale
+            formatter.locale = locale
+        }
+        return formatter.localizedString(for: date, relativeTo: now)
+    }
+}
+
+/// Isolates `listModel.isOffline` / `hasLoaded` / `lastRefreshedAt` reads from
+/// `HomeView.body` so session-list refreshes do not re-evaluate the navigation shell.
+private struct HomeConnectionNoticeContainer: View {
+    let session: HubSession
+    let listModel: SessionListModel
+    let showsTransientStatus: Bool
+
+    var body: some View {
+        SessionConnectionNotice(
+            state: session.connectionState,
+            showsCachedSessions: listModel.isOffline && listModel.hasLoaded,
+            lastRefreshedAt: listModel.lastRefreshedAt,
+            showsTransientStatus: showsTransientStatus,
+            onRetry: { Task { await listModel.refresh() } }
+        )
+    }
+}
+
+private struct HomeConnectionSubtitleModifier: ViewModifier {
+    let session: HubSession
+    let listModel: SessionListModel
+    let isEnabled: Bool
+    let revealed: Bool
+
+    func body(content: Content) -> some View {
+        let message: String? = if isEnabled && revealed {
+            SessionConnectionNotice(
+                state: session.connectionState,
+                showsCachedSessions: listModel.isOffline && listModel.hasLoaded,
+                lastRefreshedAt: listModel.lastRefreshedAt,
+                showsTransientStatus: false
+            ).transientMessage(revealed: true)
+        } else {
+            nil
+        }
+        content.modifier(ConnectionSubtitle(message: message))
+    }
+}
+
+private struct HomeFilterToolbarContent: ToolbarContent {
+    let model: SessionListModel
+    let placement: ToolbarItemPlacement
+
+    var body: some ToolbarContent {
+        if model.showsFilterMenu {
+            ToolbarItem(placement: placement) {
+                SessionFilterMenu(model: model)
+            }
+        }
     }
 }
 

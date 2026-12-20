@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import type { ApiSessionClient } from '@/api/apiSession';
-import type { AgentState } from '@/api/types';
+import { AgentStateSchema, type AgentState } from '@/api/types';
 import { INDETERMINATE_SYMBOL } from '../codexAppServerClient';
 import { asyncQuestionsForItem, SharedCodexAsyncQuestions } from './asyncQuestions';
 
@@ -19,14 +19,14 @@ function nativeReply(client: string, details = 'Details') {
         { questionItemId: detailsQuestion.questionItemId, answer: details, question: detailsQuestion.title }
     ]);
 }
-function fixture() {
-    let state: AgentState = {};
+function fixture(initialState: AgentState = {}) {
+    let state = initialState;
     const send = vi.fn();
     const session = { getMetadata: () => ({ codexSessionId: 'thread' }), sendAgentMessage: send,
         updateAgentState: (fn: (state: AgentState) => AgentState) => { state = fn(state); }
     } as unknown as ApiSessionClient;
     const submit = vi.fn(async (_threadId: string, _text: string, _id: string) => {});
-    const manager = new SharedCodexAsyncQuestions(session, submit);
+    const manager = new SharedCodexAsyncQuestions(session, submit, initialState.completedRequests);
     return { manager, send, submit, state: () => state };
 }
 
@@ -162,6 +162,31 @@ describe('Codex queued follow-up questions', () => {
         expect(f.state().requests![question.id]).toBeUndefined();
         f.manager.observeItem('thread', nativeReply('Terminal'));
         expect(f.state().completedRequests![question.id].status).toBe('resolved');
+    });
+
+    it('keeps a dismissed question closed after restart and restores an unanswered sibling', async () => {
+        const siblingItem = {
+            type: 'agentMessage', id: 'call_async_sibling', delivery: 'async',
+            text: 'Second prompt?', questions: [{ title: 'Second prompt?', options: ['Yes', 'No'] }]
+        };
+        const [unanswered] = asyncQuestionsForItem('thread', siblingItem);
+        const before = fixture();
+        const dismissed = question;
+        before.manager.observeItem('thread', item);
+        before.manager.observeItem('thread', siblingItem);
+        await before.manager.answer({ id: dismissed.id, approved: false });
+        before.manager.close();
+
+        const restored = fixture(AgentStateSchema.parse(JSON.parse(JSON.stringify(before.state()))));
+        restored.manager.observeItem('thread', item);
+        restored.manager.observeItem('thread', siblingItem);
+        expect(Object.keys(restored.state().requests ?? {})).toEqual([unanswered.id]);
+        expect(restored.state().completedRequests?.[dismissed.id]).toEqual(before.state().completedRequests?.[dismissed.id]);
+        expect(await restored.manager.answer({ id: dismissed.id, approved: false })).toBe(false);
+        expect(restored.send).not.toHaveBeenCalled();
+
+        restored.manager.observeItem('thread', nativeReply('Terminal'));
+        expect(restored.state().completedRequests?.[dismissed.id]?.status).toBe('resolved');
     });
 
     it('parses literal reply tags inside an answer and ignores quoted or malformed replies', () => {

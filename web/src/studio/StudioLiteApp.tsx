@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import ReactMarkdown from 'react-markdown'
 import remarkGfm from 'remark-gfm'
+import { randomId } from '@/lib/randomId'
 import type { PublicStudioMessage, PublicStudioResponse, StudioPostKind } from '@/types/api'
 import {
     countNewStudioMessages,
@@ -63,7 +64,7 @@ function getLocale(): Locale {
 function getGuestId(): string {
     const existing = localStorage.getItem(GUEST_ID_KEY)
     if (existing) return existing
-    const id = `guest-${crypto.randomUUID()}`
+    const id = `guest-${randomId()}`
     localStorage.setItem(GUEST_ID_KEY, id)
     return id
 }

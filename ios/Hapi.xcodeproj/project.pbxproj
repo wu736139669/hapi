@@ -499,7 +499,7 @@
 					"$(inherited)",
 					"@executable_path/Frameworks",
 				);
-				MARKETING_VERSION = 0.36.5;
+				MARKETING_VERSION = 0.37.3;
 				PRODUCT_BUNDLE_IDENTIFIER = com.wusu.hapi;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SUPPORTS_MACCATALYST = YES;
@@ -534,7 +534,7 @@
 					"$(inherited)",
 					"@executable_path/Frameworks",
 				);
-				MARKETING_VERSION = 0.36.5;
+				MARKETING_VERSION = 0.37.3;
 				PRODUCT_BUNDLE_IDENTIFIER = com.wusu.hapi;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SUPPORTS_MACCATALYST = YES;
@@ -562,7 +562,7 @@
 					"@executable_path/Frameworks",
 					"@executable_path/../../Frameworks",
 				);
-				MARKETING_VERSION = 0.36.5;
+				MARKETING_VERSION = 0.37.3;
 				PRODUCT_BUNDLE_IDENTIFIER = com.wusu.hapi.HapiNotificationService;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SKIP_INSTALL = YES;
@@ -591,7 +591,7 @@
 					"@executable_path/Frameworks",
 					"@executable_path/../../Frameworks",
 				);
-				MARKETING_VERSION = 0.36.5;
+				MARKETING_VERSION = 0.37.3;
 				PRODUCT_BUNDLE_IDENTIFIER = com.wusu.hapi.HapiNotificationService;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SKIP_INSTALL = YES;
@@ -619,7 +619,7 @@
 					"@executable_path/Frameworks",
 					"@executable_path/../../Frameworks",
 				);
-				MARKETING_VERSION = 0.36.5;
+				MARKETING_VERSION = 0.37.3;
 				PRODUCT_BUNDLE_IDENTIFIER = com.wusu.hapi.HapiWidgets;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SDKROOT = iphoneos;
@@ -649,7 +649,7 @@
 					"@executable_path/Frameworks",
 					"@executable_path/../../Frameworks",
 				);
-				MARKETING_VERSION = 0.36.5;
+				MARKETING_VERSION = 0.37.3;
 				PRODUCT_BUNDLE_IDENTIFIER = com.wusu.hapi.HapiWidgets;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SDKROOT = iphoneos;

@@ -75,6 +75,7 @@ describe('team context survives resume', () => {
             _startingMode?: string,
             _forkSession?: boolean,
             _reservedSessionId?: string,
+            _resumeSessionAt?: string,
             team?: unknown
         ) => {
             capturedTeam = team
@@ -131,7 +132,7 @@ describe('team context survives resume', () => {
 
         let capturedTeam: unknown = 'unset'
         ;(restartedEngine as any).rpcGateway.spawnSession = async (...args: unknown[]) => {
-            capturedTeam = args[18]
+            capturedTeam = args[19]
             restartedEngine.handleSessionAlive({ sid: session.id, time: Date.now() })
             return { type: 'success', sessionId: session.id }
         }

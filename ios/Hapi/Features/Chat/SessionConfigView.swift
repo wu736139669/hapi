@@ -61,6 +61,10 @@ struct SessionConfigView: View {
     @State private var model: SessionConfigModel
     @State private var detent: PresentationDetent = .medium
     private let detentBinding: Binding<PresentationDetent>?
+    @State private var modelPickerOpen = false
+    @State private var saveProfileAlertOpen = false
+    @State private var newProfileName = ""
+    private let profileStore: AgentProfileStore = .shared
     let notice: String?
 
     @Environment(\.dismiss) private var dismiss
@@ -92,7 +96,10 @@ struct SessionConfigView: View {
                 .hapiScreenSkinBackground()
                 .navigationTitle("Session Settings")
                 .navigationBarTitleDisplayMode(.inline)
-                .toolbar { doneButton }
+                .toolbar {
+                    profilesButton
+                    doneButton
+                }
         }
         .hapiSheetAppearance()
         .safeAreaInset(edge: .bottom, spacing: 0) { feedback }
@@ -102,6 +109,39 @@ struct SessionConfigView: View {
         )
         .presentationContentInteraction(.scrolls)
         .onAppear { model.loadModels() }
+        .sheet(isPresented: $modelPickerOpen) {
+            let options = (model.config.modelOptions ?? []).map {
+                ModelPickerOption(value: $0.value, label: $0.label)
+            }
+            SearchableModelPickerSheet(
+                title: "Model",
+                options: options,
+                selectedValue: model.currentModel
+            ) { chosen in
+                model.selectModel(chosen)
+            }
+            .macSheetSizing()
+            .hapiSheetAppearance()
+        }
+        .alert("Save Profile", isPresented: $saveProfileAlertOpen) {
+            TextField("Profile name", text: $newProfileName)
+            Button("Cancel", role: .cancel) {}
+            Button("Save") {
+                if let flavor = model.config.flavor {
+                    profileStore.save(AgentProfile(
+                        name: newProfileName,
+                        flavor: flavor,
+                        model: model.currentModel,
+                        effort: model.currentEffort,
+                        permissionMode: model.config.permissionModes.isEmpty ? nil : model.permission
+                    ))
+                }
+                newProfileName = ""
+            }
+            .disabled(newProfileName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+        } message: {
+            Text("Save the current model, effort, and permission mode for quick reuse.")
+        }
     }
 
     private var settingsForm: some View {
@@ -208,22 +248,22 @@ struct SessionConfigView: View {
     }
 
     private var modelRow: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            // A Menu/Picker with hundreds of OpenCode models re-laid out its
-            // whole inline Picker on every config update (lag + scroll reset).
-            // A pushed List is lazy and keeps its scroll position.
-            NavigationLink {
-                SessionModelPicker(
-                    options: model.config.modelOptions ?? [],
-                    unlisted: model.unlistedModelOption,
-                    selected: model.currentModel
-                ) { value in
-                    model.selectModel(value)
-                }
+        let modelDisabled = model.config.modelOptionsLoading || model.modelLoadFailed || model.config.modelOptions?.isEmpty != false
+        return VStack(alignment: .leading, spacing: 8) {
+            Button {
+                modelPickerOpen = true
             } label: {
-                SessionConfigSummaryRow(title: "Model", value: Text(verbatim: model.modelLabel))
+                HStack(spacing: 8) {
+                    SessionConfigSummaryRow(title: "Model", value: Text(verbatim: model.modelLabel))
+                    Image(systemName: "chevron.right")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.tertiary)
+                        .accessibilityHidden(true)
+                }
+                .contentShape(Rectangle())
             }
-            .disabled(model.config.modelOptionsLoading || model.modelLoadFailed || model.config.modelOptions?.isEmpty != false)
+            .buttonStyle(.plain)
+            .disabled(modelDisabled)
             .accessibilityIdentifier("session-config-model")
 
             if model.config.modelOptionsLoading {
@@ -240,6 +280,54 @@ struct SessionConfigView: View {
                 Text("Model list unavailable for this session.")
                     .foregroundStyle(.secondary)
                     .accessibilityIdentifier("session-config-model-unavailable")
+            }
+        }
+    }
+
+    @ToolbarContentBuilder
+    private var profilesButton: some ToolbarContent {
+        if let flavor = model.config.flavor, model.hasSettings {
+            let matching = profileStore.profiles(forFlavor: flavor)
+            ToolbarItem(placement: .topBarLeading) {
+                Menu {
+                    if !matching.isEmpty {
+                        Section("Profiles") {
+                            ForEach(matching) { profile in
+                                Button {
+                                    HapiHaptics.light()
+                                    model.applyProfile(profile)
+                                } label: {
+                                    Text(verbatim: profile.name)
+                                    if !profile.summaryText.isEmpty {
+                                        Text(verbatim: profile.summaryText)
+                                    }
+                                }
+                            }
+                        }
+                        Menu {
+                            ForEach(matching) { profile in
+                                Button(role: .destructive) {
+                                    profileStore.delete(id: profile.id)
+                                } label: {
+                                    Label(profile.name, systemImage: "trash")
+                                }
+                            }
+                        } label: {
+                            Label("Delete Profile", systemImage: "trash")
+                        }
+                        Divider()
+                    }
+                    Button {
+                        newProfileName = ""
+                        saveProfileAlertOpen = true
+                    } label: {
+                        Label("Save Current as Profile…", systemImage: "plus.circle")
+                    }
+                } label: {
+                    Label("Profiles", systemImage: "bookmark")
+                }
+                .disabled(model.isApplying)
+                .accessibilityIdentifier("session-config-profiles")
             }
         }
     }

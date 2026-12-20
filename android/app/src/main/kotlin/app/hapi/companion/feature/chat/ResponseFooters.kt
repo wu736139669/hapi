@@ -6,11 +6,15 @@ import app.hapi.protocol.chat.ChatBlock
 import app.hapi.protocol.chat.CliOutputBlock
 import app.hapi.protocol.chat.CodexReview
 import app.hapi.protocol.chat.CodexReviewBlock
+import app.hapi.protocol.chat.DisplayLinksBlock
+import app.hapi.protocol.chat.NormalizedAgentContent
 import app.hapi.protocol.chat.ToolCallBlock
 import app.hapi.protocol.chat.ToolGroupBlock
+import app.hapi.protocol.chat.UserTextBlock
 import app.hapi.protocol.chat.VisibleChatBlock
 import app.hapi.protocol.chat.buildMessageMetadataLabels
 import app.hapi.protocol.chat.messageMetadataForBlock
+import app.hapi.protocol.chat.translatedFrom
 import app.hapi.protocol.chat.visibleBlockRole
 
 /**
@@ -21,8 +25,9 @@ import app.hapi.protocol.chat.visibleBlockRole
  * join and [app.hapi.protocol.chat.aggregateResponseGroups].
  *
  * @property copyText the run's prose (agent text, assistant CLI output, Codex
- *   review), each part trimmed and joined by a blank line; reasoning and
- *   tools are excluded (web `getAssistantCopyText`). Null when there is none.
+ *   review, display-links cards), each part trimmed and joined by a blank line;
+ *   reasoning and tools are excluded (web `getAssistantCopyText`). Null when
+ *   there is none; sharing needs it too.
  * @property detailsBlock the block whose metadata the details dialog shows:
  *   the run's first block (which carries the group aggregate), or the first
  *   block with any usage labels when the first has none.
@@ -61,12 +66,50 @@ internal fun buildResponseFooters(
     return footers
 }
 
+/**
+ * The shareable text of the turn containing [anchorId]: the user prompt as a
+ * Markdown quote, then every response's prose up to the next prompt. Null
+ * when the turn has no text at all.
+ */
+internal fun turnShareText(blocks: List<VisibleChatBlock>, anchorId: String): String? {
+    val anchor = blocks.indexOfFirst { it.stableId == anchorId }
+    if (anchor < 0) return null
+    var start = anchor
+    while (start >= 0 && blocks[start] !is UserTextBlock) start -= 1
+    var end = anchor + 1
+    while (end < blocks.size && blocks[end] !is UserTextBlock) end += 1
+
+    val parts = ArrayList<String>()
+    (blocks.getOrNull(start) as? UserTextBlock)?.let { prompt ->
+        (prompt.translatedFrom ?: prompt.text).trim().ifEmpty { null }
+            ?.let { text -> parts += text.lines().joinToString("\n") { "> $it" } }
+    }
+    for (index in start + 1 until end) {
+        val block = blocks[index]
+        if (visibleBlockRole(block) == "assistant") copyablePart(block)?.let(parts::add)
+    }
+    return parts.joinToString("\n\n").ifEmpty { null }
+}
+
 private fun copyablePart(block: VisibleChatBlock): String? = when (block) {
-    is AgentTextBlock -> block.text
-    is CliOutputBlock -> block.text
-    is CodexReviewBlock -> formatCodexReviewText(block.review)
+    is AgentTextBlock -> block.text.trim().ifEmpty { null }
+    is CliOutputBlock -> block.text.trim().ifEmpty { null }
+    is CodexReviewBlock -> formatCodexReviewText(block.review).trim().ifEmpty { null }
+    // Keep the stored href bytes. trim() would drop a trailing U+00A0.
+    is DisplayLinksBlock -> formatDisplayLinksText(block.urls).ifEmpty { null }
     else -> null
-}?.trim()?.ifEmpty { null }
+}
+
+/** Link cards enter copy/share text as title (when present) plus full href. */
+internal fun formatDisplayLinksText(urls: List<NormalizedAgentContent.DisplayLinkItem>): String =
+    urls.mapNotNull { item ->
+        val href = item.href.replace(Regex("^[\\t\\n\\u000B\\u000C\\r ]+"), "").replace(Regex("[\\t\\n\\u000B\\u000C\\r ]+$"), "")
+        if (href.isEmpty()) null
+        else {
+            val title = item.title?.trim()?.takeIf { it.isNotEmpty() }
+            if (title != null) "$title\n$href" else href
+        }
+    }.joinToString("\n\n")
 
 /** Port of web `formatCodexReviewText` (assistant-runtime.ts), the review card's copy text. */
 internal fun formatCodexReviewText(review: CodexReview): String {

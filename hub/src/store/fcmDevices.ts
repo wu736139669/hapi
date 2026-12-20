@@ -1,6 +1,11 @@
 import type { Database } from 'bun:sqlite'
 
-import type { NativeDevicePlatform, StoredFcmDevice } from './types'
+import type {
+    NativeDevicePlatform,
+    NativePushPreferences,
+    NativePushPreferencesInput,
+    StoredFcmDevice
+} from './types'
 
 type DbFcmDeviceRow = {
     id: number
@@ -10,6 +15,7 @@ type DbFcmDeviceRow = {
     device_id: string
     push_key: string | null
     muted_session_ids: string | null
+    preferences_json: string | null
     created_at: number
     updated_at: number
 }
@@ -31,6 +37,57 @@ function serializeMutedSessionIds(ids: readonly string[] | undefined): string | 
     return unique.length > 0 ? JSON.stringify(unique) : null
 }
 
+export function normalizeNativePushPreferences(
+    input: NativePushPreferencesInput
+): NativePushPreferences {
+    return {
+        ready: input.ready ?? true,
+        permissionRequest: input.permissionRequest ?? true,
+        inputRequest: input.inputRequest ?? true,
+        modelError: input.modelError ?? true
+    }
+}
+
+export function parseNativePushPreferences(raw: string | null | undefined): NativePushPreferences | null {
+    if (!raw) return null
+    try {
+        const parsed = JSON.parse(raw) as unknown
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null
+        const obj = parsed as Record<string, unknown>
+        return {
+            ready: typeof obj.ready === 'boolean' ? obj.ready : true,
+            permissionRequest: typeof obj.permissionRequest === 'boolean' ? obj.permissionRequest : true,
+            inputRequest: typeof obj.inputRequest === 'boolean' ? obj.inputRequest : true,
+            modelError: typeof obj.modelError === 'boolean' ? obj.modelError : true
+        }
+    } catch {
+        return null
+    }
+}
+
+/**
+ * Returns whether a native device wants push delivery for `eventType`.
+ * Unset preferences (`null`/`undefined`) and unknown future event types fail open (`true`).
+ */
+export function isNativePushEventEnabled(
+    preferences: NativePushPreferences | null | undefined,
+    eventType: string
+): boolean {
+    if (!preferences) return true
+    switch (eventType) {
+        case 'ready':
+            return preferences.ready
+        case 'permission-request':
+            return preferences.permissionRequest
+        case 'input-request':
+            return preferences.inputRequest
+        case 'model-error':
+            return preferences.modelError
+        default:
+            return true
+    }
+}
+
 function toStoredFcmDevice(row: DbFcmDeviceRow): StoredFcmDevice {
     return {
         id: row.id,
@@ -40,6 +97,7 @@ function toStoredFcmDevice(row: DbFcmDeviceRow): StoredFcmDevice {
         deviceId: row.device_id,
         pushKey: row.push_key,
         mutedSessionIds: parseMutedSessionIds(row.muted_session_ids),
+        preferences: parseNativePushPreferences(row.preferences_json),
         createdAt: row.created_at,
         updatedAt: row.updated_at
     }
@@ -54,10 +112,15 @@ export function upsertFcmDevice(
         deviceId: string
         pushKey?: string
         mutedSessionIds?: string[]
+        preferences?: NativePushPreferencesInput
     }
 ): void {
     const now = Date.now()
     const hasMutedSessionIds = device.mutedSessionIds !== undefined
+    const hasPreferences = device.preferences !== undefined
+    const preferencesJson = hasPreferences
+        ? JSON.stringify(normalizeNativePushPreferences(device.preferences!))
+        : null
     const params = {
         namespace,
         token: device.token,
@@ -66,6 +129,8 @@ export function upsertFcmDevice(
         push_key: device.pushKey ?? null,
         has_muted_session_ids: hasMutedSessionIds ? 1 : 0,
         muted_session_ids: hasMutedSessionIds ? serializeMutedSessionIds(device.mutedSessionIds) : null,
+        has_preferences: hasPreferences ? 1 : 0,
+        preferences_json: preferencesJson,
         created_at: now,
         updated_at: now
     }
@@ -82,9 +147,9 @@ export function upsertFcmDevice(
 
         db.prepare(`
             INSERT INTO fcm_devices (
-                namespace, token, platform, device_id, push_key, muted_session_ids, created_at, updated_at
+                namespace, token, platform, device_id, push_key, muted_session_ids, preferences_json, created_at, updated_at
             ) VALUES (
-                @namespace, @token, @platform, @device_id, @push_key, @muted_session_ids, @created_at, @updated_at
+                @namespace, @token, @platform, @device_id, @push_key, @muted_session_ids, @preferences_json, @created_at, @updated_at
             )
             ON CONFLICT(namespace, device_id, platform)
             DO UPDATE SET
@@ -93,6 +158,10 @@ export function upsertFcmDevice(
                 muted_session_ids = CASE
                     WHEN @has_muted_session_ids = 1 THEN excluded.muted_session_ids
                     ELSE fcm_devices.muted_session_ids
+                END,
+                preferences_json = CASE
+                    WHEN @has_preferences = 1 THEN excluded.preferences_json
+                    ELSE fcm_devices.preferences_json
                 END,
                 updated_at = excluded.updated_at
         `).run(params)

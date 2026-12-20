@@ -19,22 +19,12 @@ final class UsageModel {
         case data(summary: UsageSummaryResponse, bars: [UsageMath.DailyBar])
     }
 
-    enum QuotasState {
-        case loading
-        case loaded(UsageQuotasResponse)
-        case error(String)
-    }
-
     private(set) var range: UsageRange = .sevenDays
     private(set) var state: State = .loading
-    private(set) var quotasState: QuotasState = .loading
-    private(set) var isRefreshingQuotas = false
-    private(set) var refreshQuotasError: String?
 
     private let api: APIClient
     private let sessionStore: SessionListStore?
     private var loadTask: Task<Void, Never>?
-    private var quotasTask: Task<Void, Never>?
 
     init(api: APIClient, sessionStore: SessionListStore? = nil) {
         self.api = api
@@ -44,9 +34,6 @@ final class UsageModel {
     func start() {
         if loadTask == nil {
             load()
-        }
-        if quotasTask == nil {
-            loadQuotas(refresh: false)
         }
     }
 
@@ -60,38 +47,16 @@ final class UsageModel {
         load()
     }
 
-    func refreshQuotas() {
-        guard !isRefreshingQuotas else { return }
-        HapiHaptics.light()
-        loadQuotas(refresh: true)
-    }
-
     func refreshAll() async {
         let range = self.range
         let timeZone = TimeZone.current
-        async let summaryResult: Result<UsageSummaryResponse, Error> = {
-            do {
-                return .success(try await self.api.usageSummary(
-                    range: range.rawValue,
-                    timeZone: timeZone.identifier,
-                    includeSessions: true
-                ))
-            } catch {
-                return .failure(error)
-            }
-        }()
-        async let quotasResult: Result<UsageQuotasResponse, Error> = {
-            do {
-                return .success(try await self.api.usageQuotas(refresh: true))
-            } catch {
-                return .failure(error)
-            }
-        }()
-
-        let (summaryRes, quotasRes) = await (summaryResult, quotasResult)
-        guard !Task.isCancelled else { return }
-        switch summaryRes {
-        case .success(let summary):
+        do {
+            let summary = try await self.api.usageSummary(
+                range: range.rawValue,
+                timeZone: timeZone.identifier,
+                includeSessions: true
+            )
+            guard !Task.isCancelled else { return }
             self.state = .data(
                 summary: summary,
                 bars: UsageMath.dailyBars(
@@ -100,22 +65,12 @@ final class UsageModel {
                     todayKey: UsageMath.todayKey(timeZone: timeZone)
                 )
             )
-        case .failure(let error):
+        } catch {
+            guard !Task.isCancelled else { return }
             self.state = .error(
                 message: error.localizedDescription,
                 isForbidden: (error as? APIError)?.status == 403
             )
-        }
-        switch quotasRes {
-        case .success(let response):
-            self.refreshQuotasError = nil
-            self.quotasState = .loaded(response)
-        case .failure(let error):
-            if case .loaded = self.quotasState {
-                self.refreshQuotasError = error.localizedDescription
-            } else {
-                self.quotasState = .error(error.localizedDescription)
-            }
         }
     }
 
@@ -165,31 +120,6 @@ final class UsageModel {
             }
         }
     }
-
-    private func loadQuotas(refresh: Bool) {
-        quotasTask?.cancel()
-        refreshQuotasError = nil
-        if refresh {
-            isRefreshingQuotas = true
-        } else {
-            quotasState = .loading
-        }
-        quotasTask = Task {
-            defer { self.isRefreshingQuotas = false }
-            do {
-                let response = try await self.api.usageQuotas(refresh: refresh)
-                guard !Task.isCancelled else { return }
-                self.quotasState = .loaded(response)
-            } catch {
-                guard !Task.isCancelled else { return }
-                if refresh, case .loaded = self.quotasState {
-                    self.refreshQuotasError = error.localizedDescription
-                } else {
-                    self.quotasState = .error(error.localizedDescription)
-                }
-            }
-        }
-    }
 }
 
 /// Owner-only token-usage dashboard (web `web/src/routes/settings/usage.tsx`
@@ -199,14 +129,17 @@ struct UsageView: View {
     @Environment(\.hapiTheme) private var theme
     @State private var model: UsageModel
     @State private var selectedDay: String?
+    private let api: APIClient
     private let onOpenSession: ((String) -> Void)?
 
     init(session: HubSession, onOpenSession: ((String) -> Void)? = nil) {
+        self.api = session.api
         _model = State(initialValue: UsageModel(api: session.api, sessionStore: session.sessionStore))
         self.onOpenSession = onOpenSession
     }
 
     init(api: APIClient) {
+        self.api = api
         _model = State(initialValue: UsageModel(api: api))
         self.onOpenSession = nil
     }
@@ -214,7 +147,7 @@ struct UsageView: View {
     var body: some View {
         ScrollView {
             VStack(spacing: 16) {
-                quotasSection
+                UsageQuotasSection(api: api)
 
                 rangePicker
 
@@ -243,140 +176,6 @@ struct UsageView: View {
         .task {
             model.start()
         }
-    }
-
-    // MARK: - CLI Account Quotas
-
-    private enum QuotaItem: Identifiable {
-        case account(key: String, account: AgentQuotaAccount, machineLabel: String?)
-        case machineError(key: String, machineLabel: String, error: String)
-
-        var id: String {
-            switch self {
-            case .account(let key, _, _), .machineError(let key, _, _):
-                return key
-            }
-        }
-    }
-
-    private var quotasSection: some View {
-        DashboardCard {
-            HStack(alignment: .center, spacing: 8) {
-                Text("CLI account quotas")
-                    .font(.subheadline.weight(.semibold))
-                Spacer(minLength: 8)
-                Button {
-                    model.refreshQuotas()
-                } label: {
-                    if model.isRefreshingQuotas {
-                        HStack(spacing: 6) {
-                            ProgressView()
-                                .controlSize(.mini)
-                            Text("Refreshing…")
-                        }
-                    } else {
-                        Text("Refresh")
-                    }
-                }
-                .font(.caption.weight(.medium))
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-                .disabled(isQuotasLoading || model.isRefreshingQuotas)
-            }
-
-            if let refreshError = model.refreshQuotasError {
-                Text(refreshError)
-                    .font(.caption)
-                    .foregroundStyle(.red)
-            }
-
-            switch model.quotasState {
-            case .loading:
-                HStack(spacing: 8) {
-                    ProgressView()
-                        .controlSize(.small)
-                    Text("Loading CLI quotas…")
-                        .font(.subheadline)
-                        .foregroundStyle(.secondary)
-                }
-                .padding(.vertical, 4)
-            case .error(let message):
-                Text(message)
-                    .font(.subheadline)
-                    .foregroundStyle(.secondary)
-            case .loaded(let response):
-                let items = visibleQuotaItems(from: response)
-                if items.isEmpty {
-                    Text("No online machines with CLI quota support.")
-                        .font(.subheadline)
-                        .foregroundStyle(.secondary)
-                } else {
-                    VStack(spacing: 12) {
-                        ForEach(Array(items.enumerated()), id: \.element.id) { index, item in
-                            if index > 0 {
-                                Divider()
-                            }
-                            switch item {
-                            case .machineError(_, let machineLabel, let error):
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text(verbatim: machineLabel)
-                                        .font(.subheadline.weight(.medium))
-                                    Text(error)
-                                        .font(.caption)
-                                        .foregroundStyle(.secondary)
-                                }
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                            case .account(_, let account, let machineLabel):
-                                AccountQuotaRow(account: account, machineLabel: machineLabel)
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    private var isQuotasLoading: Bool {
-        if case .loading = model.quotasState { return true }
-        return false
-    }
-
-    private func visibleQuotaItems(from response: UsageQuotasResponse) -> [QuotaItem] {
-        let showMachineLabel = response.machines.count > 1
-        var items: [QuotaItem] = []
-        for machine in response.machines {
-            let label = (machine.machineName?.isEmpty == false ? machine.machineName : nil) ?? machine.machineId
-            if !machine.supported {
-                items.append(.machineError(
-                    key: "\(machine.machineId):unsupported",
-                    machineLabel: label,
-                    error: String(localized: "Runner update required to read CLI quotas.")
-                ))
-                continue
-            }
-            if let error = machine.error, machine.accounts.isEmpty {
-                let message = error.contains("RPC method not available")
-                    ? String(localized: "Runner update required to read CLI quotas.")
-                    : error
-                items.append(.machineError(
-                    key: "\(machine.machineId):error",
-                    machineLabel: label,
-                    error: message
-                ))
-                continue
-            }
-            for account in machine.accounts {
-                if !account.available && account.status == "unavailable" {
-                    continue
-                }
-                items.append(.account(
-                    key: "\(machine.machineId):\(account.agent)",
-                    account: account,
-                    machineLabel: showMachineLabel ? label : nil
-                ))
-            }
-        }
-        return items
     }
 
     // MARK: - Range control
@@ -576,130 +375,6 @@ struct UsageView: View {
             UsageMath.formatTokens(bucket.inputTokens),
             UsageMath.formatTokens(bucket.outputTokens)
         )
-    }
-}
-
-// MARK: - Account Quota Row
-
-private struct AccountQuotaRow: View {
-    let account: AgentQuotaAccount
-    let machineLabel: String?
-
-    private static let resetFormatter: DateFormatter = {
-        let formatter = DateFormatter()
-        formatter.setLocalizedDateFormatFromTemplate("MMM d HH:mm")
-        return formatter
-    }()
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack(alignment: .firstTextBaseline, spacing: 6) {
-                Text(verbatim: agentTitle)
-                    .font(.subheadline.weight(.semibold))
-                if let machineLabel {
-                    badge(machineLabel, foreground: .secondary)
-                }
-                if let plan = account.planLabel, !plan.isEmpty {
-                    badge(plan, foreground: .primary)
-                }
-                if let credits = account.creditsLabel, !credits.isEmpty {
-                    badge(credits, foreground: Color.accentColor)
-                }
-                Spacer(minLength: 6)
-                if let accountLabel = account.accountLabel, !accountLabel.isEmpty {
-                    Text(verbatim: accountLabel)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                        .truncationMode(.middle)
-                }
-            }
-
-            if !account.buckets.isEmpty {
-                VStack(spacing: 10) {
-                    ForEach(account.buckets) { bucket in
-                        quotaBucketRow(bucket)
-                    }
-                }
-            }
-
-            if let note = effectiveNote {
-                Text(note)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            }
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-    }
-
-    private var agentTitle: String {
-        switch account.agent {
-        case "codex": return "Codex"
-        case "agy": return "Antigravity (agy)"
-        case "claude": return "Claude Code"
-        default: return account.agent
-        }
-    }
-
-    private var effectiveNote: String? {
-        if let note = account.note, !note.isEmpty {
-            return note
-        }
-        switch account.status {
-        case "unauthenticated":
-            return String(localized: "Not signed in on this machine.")
-        case "custom_provider":
-            return String(localized: "Quota unavailable for custom provider.")
-        case "error":
-            return String(localized: "Failed to read quota.")
-        default:
-            return nil
-        }
-    }
-
-    private func badge(_ text: String, foreground: Color) -> some View {
-        Text(verbatim: text)
-            .font(.caption2.weight(.medium))
-            .foregroundStyle(foreground)
-            .padding(.horizontal, 6)
-            .padding(.vertical, 2)
-            .background(Color(.tertiarySystemFill), in: Capsule())
-            .lineLimit(1)
-    }
-
-    private func quotaBucketRow(_ bucket: AgentQuotaBucket) -> some View {
-        let remaining = Int(bucket.remainingPercent.rounded())
-        let used = Int(bucket.usedPercent.rounded())
-        let barColor: Color = if bucket.remainingPercent <= 5 {
-            .red
-        } else if bucket.remainingPercent <= 20 {
-            .orange
-        } else {
-            .accentColor
-        }
-        return VStack(alignment: .leading, spacing: 4) {
-            HStack(alignment: .firstTextBaseline, spacing: 8) {
-                Text(verbatim: bucket.label)
-                    .font(.caption.weight(.medium))
-                    .lineLimit(1)
-                    .truncationMode(.tail)
-                Spacer(minLength: 8)
-                Text(String(
-                    format: String(localized: "%lld%% left (%lld%% used)"),
-                    Int64(remaining),
-                    Int64(used)
-                ))
-                .font(.caption)
-                .foregroundStyle(.secondary)
-            }
-            ShareTrack(fraction: bucket.remainingPercent / 100.0, tint: barColor, minFraction: 0)
-            if let resetsAt = bucket.resetsAt {
-                let formatted = Self.resetFormatter.string(from: Date(timeIntervalSince1970: Double(resetsAt) / 1000.0))
-                Text(String(format: String(localized: "Resets %@"), formatted))
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
-            }
-        }
     }
 }
 

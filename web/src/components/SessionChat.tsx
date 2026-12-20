@@ -1,13 +1,15 @@
+import { useQueryClient } from '@tanstack/react-query'
+import { useSessionFilesPanel } from '@/components/SessionFilesPanel'
+import { BranchConversationDialog } from '@/components/BranchConversationDialog'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { flushSync } from 'react-dom'
 import { Link, useNavigate } from '@tanstack/react-router'
 import { PRESERVE_SESSION_SIDEBAR_SCROLL } from '@/lib/sessionNavigation'
 import { AssistantRuntimeProvider, useAui, useAuiState } from '@assistant-ui/react'
 import { DragDropZone } from '@/components/AssistantChat/DragDropZone'
-import { ApiError, type ApiClient } from '@/api/client'
+import { ApiError, apiErrorMessage, type ApiClient } from '@/api/client'
 import { ForkPreviewDialog } from '@/components/AssistantChat/ForkPreviewDialog'
 import { ConfirmDialog } from '@/components/ui/ConfirmDialog'
-import { BranchConversationDialog } from '@/components/BranchConversationDialog'
 import { useForkFlow } from '@/hooks/useForkFlow'
 import { rewindMessageWindow } from '@/lib/message-window-store'
 import type {
@@ -38,9 +40,10 @@ import { useCodexExplorationCollapse } from '@/hooks/useCodexExplorationCollapse
 import { useExecutionProcess } from '@/hooks/useExecutionProcess'
 import { isQueuedForInvocation } from '@/lib/messages'
 import { sendVoiceMessage } from '@/lib/dictationSend'
-import { inactiveSessionCanResume } from '@/lib/sessionResume'
+import { inactiveSessionBannerKey, inactiveSessionCanResume } from '@/lib/sessionResume'
 import {
     getCodexModelReasoningEfforts,
+    resolveCodexModel,
     supportsCodexReasoningEffort
 } from '@/lib/codexModelCapabilities'
 import { createSerialAsyncQueue } from '@/lib/serialAsyncQueue'
@@ -56,6 +59,8 @@ import { HappyThread } from '@/components/AssistantChat/HappyThread'
 import { QueuedMessagesBar } from '@/components/AssistantChat/QueuedMessagesBar'
 import { AsyncQuestionsPanel } from '@/components/AssistantChat/AsyncQuestionsPanel'
 import { ScratchlistDrawer } from '@/components/AssistantChat/ScratchlistPanel'
+import { useChatShortcuts } from '@/hooks/useChatShortcuts'
+import { DEFAULT_CHAT_SHORTCUTS, isChatShortcutEvent, isGlobalChatShortcutInScope, matchesChatShortcut } from '@/lib/chatShortcuts'
 import { useHubScratchlist } from '@/lib/use-hub-scratchlist'
 import { useSessions } from '@/hooks/queries/useSessions'
 import { getSessionTitle } from '@/lib/sessionTitle'
@@ -97,6 +102,8 @@ import {
 } from '@/lib/composer-attachment-drafts'
 import { useTranslation } from '@/lib/use-translation'
 import { queryKeys } from '@/lib/query-keys'
+import { useOptionalAddToast } from '@/lib/toast-context'
+import { useSessionInputTranslation } from '@/hooks/useSessionInputTranslation'
 import type { SendMessageAcceptance } from '@/hooks/mutations/useSendMessage'
 import { handoffComposerDraft, transferComposerDraftThenNavigate } from '@/lib/composer-draft-transfer'
 import { SessionHeader } from '@/components/SessionHeader'
@@ -191,7 +198,6 @@ export function mergeStagedAttachmentsInOrder(
     const stagedById = new Map(staged.map((attachment) => [attachment.id, attachment]))
     return attachments.map((attachment) => stagedById.get(attachment.id) ?? attachment)
 }
-
 export function resolvePiContextWindow(
     models: PiModelSummary[] | undefined,
     selectedModel: { provider: string; modelId: string } | null | undefined,
@@ -262,12 +268,7 @@ export function shouldAutoClearPendingSchedule(pending: PendingSchedule | null):
 }
 
 /**
- * True if the keystroke matches the scratchlist-mode toggle shortcut
- * (Ctrl/Cmd + Shift + S, no Alt). Pure / exported for unit tests.
- *
- * Convention: matches the v1 always-visible panel's shortcut so muscle
- * memory carries over. Sibling globals follow the same modifier shape
- * (Ctrl/Cmd-m cycles agent model in HappyComposer).
+ * Match the scratchlist-mode binding. The default is Ctrl/Cmd + Shift + S.
  */
 export function isScratchlistToggleHotkey(e: {
     metaKey: boolean
@@ -275,11 +276,8 @@ export function isScratchlistToggleHotkey(e: {
     shiftKey: boolean
     altKey: boolean
     key: string
-}): boolean {
-    if (!(e.metaKey || e.ctrlKey)) return false
-    if (!e.shiftKey) return false
-    if (e.altKey) return false
-    return e.key === 'S' || e.key === 's'
+}, shortcut: string | null = DEFAULT_CHAT_SHORTCUTS.scratchlist): boolean {
+    return matchesChatShortcut(e, shortcut)
 }
 
 /**
@@ -294,7 +292,7 @@ export function isScratchlistToggleHotkey(e: {
  *     role="dialog", as do FueCallout / ScheduleTimePicker / ImagePreview)
  *   - HTMLInputElement (single-line inputs)
  *   - HTMLSelectElement
- *   - any contentEditable host
+ *   - contentEditable hosts outside the chat composer
  *
  * NOT blocked:
  *   - HTMLTextAreaElement (the composer textarea is the normal focus
@@ -309,6 +307,7 @@ export function isScratchlistHotkeyBlockedTarget(target: EventTarget | null): bo
     if (target.closest('[role="dialog"]') !== null) return true
     if (target instanceof HTMLInputElement) return true
     if (target instanceof HTMLSelectElement) return true
+    if (target.closest('[data-composer-shortcut-input]')) return false
     // isContentEditable is the authoritative check in real browsers but
     // jsdom doesn't implement it; the attribute fallback covers both.
     if (target.isContentEditable === true) return true
@@ -346,6 +345,15 @@ export function isSelectAllTargetBlocked(target: EventTarget | null): boolean {
     return contenteditable !== null && contenteditable !== 'false'
 }
 
+function findFilesPanelForSelectAll(target: EventTarget | null): HTMLElement | null {
+    const panelOf = (node: Node | null | undefined): HTMLElement | null => {
+        const element = node instanceof Element ? node : node?.parentElement
+        return element?.closest<HTMLElement>('[data-session-files-panel]') ?? null
+    }
+    return panelOf(target instanceof Node ? target : null)
+        ?? panelOf(window.getSelection()?.anchorNode)
+}
+
 /**
  * Chromium quirk: when a page contains a contenteditable element (the
  * rich composer), Ctrl/Cmd+A with focus OUTSIDE the editable collapses
@@ -368,13 +376,19 @@ export function applyGlobalSelectAll(e: KeyboardEvent): boolean {
     if (!(e.ctrlKey || e.metaKey) || e.altKey || e.shiftKey) return false
     if (e.key !== 'a' && e.key !== 'A') return false
     if (isSelectAllTargetBlocked(e.target)) return false
+    // With the files panel open beside the chat, select the pane the user is
+    // working in: clicking file text can leave focus on <body>, so the
+    // current selection's anchor counts as well as the key target.
+    const filesPanel = findFilesPanelForSelectAll(e.target)
     // The thread container is rendered by HappyThread; its class is the
     // stable handle between the page-level shortcut and the message DOM.
-    const thread = document.querySelector<HTMLElement>('.happy-thread-messages')
-    if (!thread || !thread.textContent) return false
+    const scope = filesPanel
+        ? filesPanel.querySelector<HTMLElement>('[data-hapi-file-scroll]') ?? filesPanel
+        : document.querySelector<HTMLElement>('.happy-thread-messages')
+    if (!scope || !scope.textContent) return false
     e.preventDefault()
     const range = document.createRange()
-    range.selectNodeContents(thread)
+    range.selectNodeContents(scope)
     const selection = window.getSelection()
     selection?.removeAllRanges()
     selection?.addRange(range)
@@ -632,6 +646,7 @@ function hasAbortableAgentRun(blocks: readonly ChatBlock[]): boolean {
 }
 
 type SessionChatProps = {
+    checkingSession?: boolean
     readThroughRevision?: number
     api: ApiClient
     baseUrl?: string
@@ -645,6 +660,10 @@ type SessionChatProps = {
     hasMoreMessages: boolean
     hasMoreNewerMessages?: boolean
     isSyncingTail: boolean
+    /** Cached re-entry: the authoritative latest-page fetch is still in flight. */
+    isCatchingUpFromCache?: boolean
+    /** Cached re-entry of a hydrated tail window: first frame can render at the bottom before the sync settles. */
+    cachedTailFirstFrame?: boolean
     isLoadingMoreMessages: boolean
     isSending: boolean
     viewMode: 'tail' | 'history'
@@ -677,6 +696,7 @@ type SessionChatProps = {
     onRetryMessage?: (localId: string) => void
     onRetryCodexTurn?: () => Promise<void> | void
     autocompleteSuggestions?: SuggestionHandler
+    autocompleteSkillNames?: readonly string[]
     availableSlashCommands?: readonly SlashCommand[]
     // The latest send the hub rejected (4xx/5xx/network).  When set, the
     // composer is asked to restore the typed text and surface an inline
@@ -690,7 +710,6 @@ type SessionChatProps = {
     initialTargetMessageId?: string
     initialTargetMessageQuery?: string
     initialPendingRequestId?: string
-    isCatchingUpFromCache?: boolean
     onInitialPendingRequestConsumed?: () => void
     searchRequestId?: number
     onLoadMessageContext?: (messageId: string) => Promise<boolean>
@@ -730,6 +749,7 @@ function SessionChatInner(props: SessionChatProps) {
     const navigate = useNavigate()
     const { toolCardDisplayMode } = useToolCardDisplayMode()
     const { conciseChatMode, setConciseChatMode } = useConciseChatMode()
+    const queryClient = useQueryClient()
     const { groupingMode: toolGroupingMode } = getToolCardDisplayPresentation(toolCardDisplayMode)
     const [historyActionPending, setHistoryActionPending] = useState(false)
 
@@ -774,6 +794,7 @@ function SessionChatInner(props: SessionChatProps) {
         props.messages.length,
         props.cursorChatOnDisk
     )
+    const inactiveBanner = inactiveSessionBannerKey(props.session, Boolean(props.checkingSession), inactiveCanResume)
     const terminalSupported = isRemoteTerminalSupported(props.session.metadata)
     // Offer the agent terminal only for an ACTIVE PTY session: a 'remote'/SDK
     // session has no agent PTY, and an archived/inactive one has no live PTY (and
@@ -854,41 +875,22 @@ function SessionChatInner(props: SessionChatProps) {
         setScratchlistMode((m) => !m)
     }, [isScratchlistParking])
     const dictateHotkeyRef = useRef<(() => void) | null>(null)
-    /**
-     * Global keyboard shortcut: Ctrl/Cmd + Shift + S toggles scratchlist
-     * mode (open/close drawer + flip composer routing).
-     *
-     * Convention matches the v1 always-visible panel's shortcut so muscle
-     * memory carries over. Other composer-adjacent globals in the app use
-     * the same modifier shape: Ctrl/Cmd-m cycles agent model in
-     * HappyComposer. Ctrl/Cmd-Shift-S is unreserved by Chrome / Firefox /
-     * Safari at the app level (browser Save As is Ctrl-S / Cmd-S, no
-     * Shift), so requiring Shift keeps the user's save-page muscle memory
-     * working. Bound at SessionChat scope (not the drawer) because the
-     * drawer is unmounted while mode is off — a drawer-scoped listener
-     * couldn't reopen it.
-     *
-     * Skipped when focus is inside an open dialog or single-line input
-     * (see isScratchlistHotkeyBlockedTarget). Otherwise fires for any
-     * focus target - composer textarea is the expected case so it's
-     * deliberately allowed. Window-level shortcut without target
-     * filtering would silently toggle mode "behind" modal dialogs
-     * (rename, schedule picker, FUE callout); the bot caught this on
-     * PR #798.
-     */
+    const { scratchlist: scratchlistShortcut, dictation: dictationShortcut } = useChatShortcuts()
+    // Keep the binding active when the drawer is closed and unmounted.
     useEffect(() => {
         const onKeyDown = (e: globalThis.KeyboardEvent) => {
             if (isScratchlistParking) return
-            if (!isScratchlistToggleHotkey(e)) return
+            if (!isChatShortcutEvent(e) || !isScratchlistToggleHotkey(e, scratchlistShortcut)) return
+            if (!isGlobalChatShortcutInScope(e)) return
             if (isScratchlistHotkeyBlockedTarget(e.target)) return
             e.preventDefault()
             setScratchlistMode((m) => !m)
         }
         window.addEventListener('keydown', onKeyDown)
         return () => window.removeEventListener('keydown', onKeyDown)
-    }, [isScratchlistParking])
+    }, [isScratchlistParking, scratchlistShortcut])
     /**
-     * Global keyboard shortcut: Ctrl/Cmd + Shift + D toggles composer
+     * The voice shortcut toggles composer
      * dictation (Settings → Voice mode: dictation) or voice assistant,
      * using the same effective toggle as the mic / dictate buttons in
      * HappyComposer. Skipped for dialog / single-line input targets;
@@ -896,8 +898,8 @@ function SessionChatInner(props: SessionChatProps) {
      */
     useEffect(() => {
         const onKeyDown = (e: globalThis.KeyboardEvent) => {
-            if (e.repeat) return
-            if (!isDictateToggleHotkey(e)) return
+            if (!isChatShortcutEvent(e) || !isDictateToggleHotkey(e, dictationShortcut)) return
+            if (!isGlobalChatShortcutInScope(e)) return
             if (isDictateHotkeyBlockedTarget(e.target)) return
             const invoke = dictateHotkeyRef.current
             if (!invoke) return
@@ -906,7 +908,7 @@ function SessionChatInner(props: SessionChatProps) {
         }
         window.addEventListener('keydown', onKeyDown)
         return () => window.removeEventListener('keydown', onKeyDown)
-    }, [])
+    }, [dictationShortcut])
     /**
      * Global select-all takeover: see applyGlobalSelectAll. Bound at
      * window scope because the broken case is focus on the page body /
@@ -999,7 +1001,7 @@ function SessionChatInner(props: SessionChatProps) {
             text: string,
             attachments?: AttachmentMetadata[],
             scheduledAt?: number | null,
-            deliveryMode: MessageDeliveryMode = 'queue',
+            deliveryMode?: MessageDeliveryMode,
         ): Promise<{ attemptId: string | null } | false> => {
             if (
                 scratchlistMode
@@ -1053,7 +1055,24 @@ function SessionChatInner(props: SessionChatProps) {
         [props.onSend, props.api, props.session.id, scratchlist, scratchlistMode],
     )
     const agentFlavor = props.session.metadata?.flavor ?? null
-    const controlledByUser = props.session.agentState?.controlledByUser === true
+    const supportsModelReasoningEffort = agentFlavor === 'codex' || agentFlavor === 'opencode' || agentFlavor === 'dsh'
+    // The effort-options query is keyed by session only, so a stale option
+    // list from the previous model would survive a switch. Reset when the
+    // session model changes. `session.model` is updated by the hub at REST-ack
+    // time, ahead of the CLI's inline ACP switch — the invalidation alone
+    // would refetch the old model's options, and the hook's pending-switch
+    // polling (currentModelId mismatch) is what actually converges the picker.
+    // The key is built inside the effect: computing it during render yields a
+    // fresh array every render, and putting that in the deps would invalidate
+    // on every streaming re-render.
+    const sessionModel = props.session.model
+    const sessionId = props.session.id
+    useEffect(() => {
+        const effortInvalidationKey = opencodeEffortOptionsInvalidationKey(agentFlavor, sessionId)
+        if (!effortInvalidationKey || sessionModel === undefined) return
+        void queryClient.resetQueries({ queryKey: effortInvalidationKey, exact: true })
+    }, [agentFlavor, sessionId, sessionModel, queryClient])
+    const controlledByUser = props.session.agentState?.controlledByUser === true && !props.session.metadata?.capabilities?.concurrentClients
     const codexCollaborationModeSupported = agentFlavor === 'codex' && !controlledByUser
     const claudeCustomModelsState = useClaudeCustomModels({
         api: props.api,
@@ -1129,7 +1148,7 @@ function SessionChatInner(props: SessionChatProps) {
     const opencodeModelsState = useOpencodeModels({
         api: props.api,
         sessionId: props.session.id,
-        enabled: !isSessionGuest && agentFlavor === 'opencode' && props.session.active
+        enabled: !isSessionGuest && agentFlavor === 'opencode' && props.session.active && !controlledByUser
     })
     const opencodeReasoningEffortState = useOpencodeReasoningEffortOptions({
         api: props.api,
@@ -1197,13 +1216,28 @@ function SessionChatInner(props: SessionChatProps) {
         enabled: !isSessionGuest && agentFlavor === 'cursor' && props.session.active
     })
     const sessionMachineId = props.session.metadata?.machineId ?? null
+    const addToast = useOptionalAddToast()
+    const inputTranslation = useSessionInputTranslation(props.api, props.session)
+    const inputTranslationToggle = inputTranslation.toggle
+    const handleToggleInputTranslation = useCallback(() => {
+        void inputTranslationToggle().catch((error: unknown) => {
+            addToast?.({
+                title: t('dialog.error.default'),
+                body: error instanceof Error ? error.message : t('dialog.error.default'),
+                sessionId: props.session.id,
+                url: `/sessions/${props.session.id}`
+            })
+        })
+    }, [addToast, inputTranslationToggle, props.session.id, t])
     // A running session discovers its models over its own connection (kimi
     // provider list --json), so this works without a background runner;
     // switching itself still goes through the existing ACP setModel path.
+    // A locally driven session cannot apply a later switch, so hide the picker
+    // under the shared controlledByUser condition.
     const kimiModelsState = useKimiModelsForSession({
         api: props.api,
         sessionId: props.session.id,
-        enabled: agentFlavor === 'kimi' && props.session.active
+        enabled: agentFlavor === 'kimi' && props.session.active && !controlledByUser
     })
     const kimiEffortOptions = useKimiReasoningEffortOptions({
         api: props.api,
@@ -1276,10 +1310,13 @@ function SessionChatInner(props: SessionChatProps) {
         value: level,
         name: level === 'xhigh' ? 'XHigh' : level.charAt(0).toUpperCase() + level.slice(1)
     })) ?? []
+    // A locally driven session's launcher passes the model only at spawn and
+    // never forwards a later switch, exactly like codex/grok/copilot above, so
+    // the picker is hidden rather than offered a change the runner drops.
     const claudeModelsState = useClaudeModels({
         api: props.api,
         machineId: sessionMachineId,
-        enabled: agentFlavor === 'claude' && props.session.active && Boolean(sessionMachineId)
+        enabled: agentFlavor === 'claude' && props.session.active && !controlledByUser && Boolean(sessionMachineId)
     })
     // Until the catalog arrives (or on a runner without discovery) this stays
     // undefined and the composer keeps its built-in Claude presets.
@@ -1863,7 +1900,7 @@ function SessionChatInner(props: SessionChatProps) {
         if (!plan.ok) {
             return
         }
-        setCursorSelectedBase(plan.nextSelectedBase)
+        // The shown base follows session.model, so a rejected request leaves no stale pick.
         if (plan.shouldApply) {
             await enqueueCursorModelApply(() => handleModelChange(plan.wireId))
         }
@@ -1885,7 +1922,6 @@ function SessionChatInner(props: SessionChatProps) {
             console.error(plan.reason)
             return
         }
-        setCursorSelectedBase(plan.nextSelectedBase)
         await enqueueCursorModelApply(() => handleModelChange(plan.wireId))
     }, [cursorPicker, cursorSelectedBase, enqueueCursorModelApply, handleModelChange, props.session.model])
 
@@ -1898,8 +1934,16 @@ function SessionChatInner(props: SessionChatProps) {
         } catch (e) {
             haptic.notification('error')
             console.error('Failed to set model reasoning effort:', e)
+            addToast?.({
+                title: t('dialog.error.default'),
+                body: apiErrorMessage(e, e instanceof ApiError
+                    ? `${t('dialog.error.default')} (HTTP ${e.status})`
+                    : t('dialog.error.default')),
+                sessionId: props.session.id,
+                url: `/sessions/${props.session.id}`
+            })
         }
-    }, [agentFlavor, dshModelsState.refetch, setModelReasoningEffort, props.onRefresh, haptic])
+    }, [agentFlavor, dshModelsState.refetch, setModelReasoningEffort, props.onRefresh, haptic, addToast, props.session.id, t])
 
     const handleEffortChange = useCallback(async (effort: string | null) => {
         try {
@@ -1939,14 +1983,20 @@ function SessionChatInner(props: SessionChatProps) {
         props.onRefresh()
     }, [switchSession, props.onRefresh])
 
+    const filesPanel = useSessionFilesPanel()
+    const filesPanelOpen = filesPanel?.open ?? false
+    const closeFilesPanel = filesPanel?.close
     const handleToggleFiles = useCallback(() => {
-        setOutlineOpen(false)
+        if (filesPanelOpen && closeFilesPanel) {
+            closeFilesPanel()
+            return
+        }
         navigate({
             to: '/sessions/$sessionId/files',
             params: { sessionId: props.session.id },
             ...PRESERVE_SESSION_SIDEBAR_SCROLL,
         })
-    }, [navigate, props.session.id])
+    }, [closeFilesPanel, filesPanelOpen, navigate, props.session.id])
 
     const handleToggleOutline = useCallback(() => {
         setOutlineOpen((open) => !open)
@@ -2135,7 +2185,7 @@ function SessionChatInner(props: SessionChatProps) {
                 serviceTier={effectiveCodexServiceTier}
                 onBack={props.onBack}
                 onToggleFiles={props.session.metadata?.path ? handleToggleFiles : undefined}
-                filesActive={false}
+                filesActive={filesPanelOpen}
                 onToggleOutline={handleToggleOutline}
                 outlineActive={outlineOpen}
                 onToggleConciseView={() => setConciseChatMode(!conciseChatMode)}
@@ -2177,11 +2227,9 @@ function SessionChatInner(props: SessionChatProps) {
                 <TeamPanel teamState={props.session.teamState} />
             )}
 
-            {sessionInactive ? (
-                <div className="mx-auto w-full max-w-content bg-[var(--app-subtle-bg)] p-3 text-sm text-[var(--app-hint)]">
-                    {inactiveCanResume
-                        ? t('session.inactive.autoResume')
-                        : t('session.inactive.cannotResume')}
+            {inactiveBanner ? (
+                <div className="mx-auto w-full max-w-content bg-[var(--app-subtle-bg)] p-3 text-center text-sm text-[var(--app-hint)]">
+                    {t(inactiveBanner)}
                 </div>
             ) : null}
 
@@ -2309,6 +2357,8 @@ function SessionChatInner(props: SessionChatProps) {
                         onJumpToTail={props.onJumpToTail}
                         readThroughRevision={!terminalVisible && props.viewMode === 'tail' ? props.readThroughRevision : undefined}
                         isSyncingTail={props.isSyncingTail}
+                        isCatchingUpFromCache={props.isCatchingUpFromCache}
+                        cachedTailFirstFrame={props.cachedTailFirstFrame}
                         messagesWarning={props.messagesWarning}
                         hasMoreMessages={props.hasMoreMessages}
                         hasMoreNewerMessages={props.hasMoreNewerMessages}
@@ -2430,9 +2480,19 @@ function SessionChatInner(props: SessionChatProps) {
                         collaborationMode={codexCollaborationModeSupported ? props.session.collaborationMode : undefined}
                         copilotAgentMode={agentFlavor === 'copilot' ? props.session.copilotAgentMode : undefined}
                         model={agentFlavor === 'agy' ? agyCurrentModel : props.session.model}
-                        modelReasoningEffort={agentFlavor === 'codex' || agentFlavor === 'dsh' || agentFlavor === 'opencode' ? props.session.modelReasoningEffort : undefined}
+                        modelReasoningEffort={supportsModelReasoningEffort ? props.session.modelReasoningEffort : undefined}
+                        defaultModelReasoningEffort={agentFlavor === 'codex'
+                            ? resolveCodexModel(codexModelsState.models, props.session.model)?.defaultReasoningEffort
+                            : undefined}
                         effort={agentFlavor === 'agy' ? agyCurrentEffort : props.session.effort}
                         agentFlavor={agentFlavor}
+                        machineId={sessionMachineId}
+                        inputTranslation={inputTranslation.visible ? {
+                            enabled: inputTranslation.enabled,
+                            fromDefault: inputTranslation.fromDefault,
+                            pending: inputTranslation.pending,
+                            onToggle: handleToggleInputTranslation
+                        } : undefined}
                         availableModelOptions={
                             agentFlavor === 'claude'
                                 ? claudeComposerModelOptions
@@ -2547,7 +2607,7 @@ function SessionChatInner(props: SessionChatProps) {
                                 : agentFlavor === 'codex'
                                 ? (props.session.active && !controlledByUser && !codexModelsState.error ? handleModelChange : undefined)
                                 : agentFlavor === 'dsh'
-                                    ? (props.session.active && !controlledByUser && !dshModelsState.error ? handleModelChange : undefined)
+                                    ? (props.session.active && !dshModelsState.error ? handleModelChange : undefined)
                                 : agentFlavor === 'cursor'
                                     ? (props.session.active
                                         && !controlledByUser
@@ -2567,6 +2627,18 @@ function SessionChatInner(props: SessionChatProps) {
                                             ? (props.session.active && !controlledByUser
                                                 ? handleModelChange
                                                 : undefined)
+                                        : agentFlavor === 'claude'
+                                            ? (props.session.active && controlledByUser
+                                                ? undefined
+                                                : handleModelChange)
+                                        : agentFlavor === 'kimi'
+                                            ? (props.session.active && controlledByUser
+                                                ? undefined
+                                                : handleModelChange)
+                                        : agentFlavor === 'opencode'
+                                            ? (props.session.active && controlledByUser
+                                                ? undefined
+                                                : handleModelChange)
                                         : handleModelChange
                         }
                         onModelEffortChange={
@@ -2581,11 +2653,10 @@ function SessionChatInner(props: SessionChatProps) {
                         }
                         onModelReasoningEffortChange={
                             !isSessionGuest
-                                && (agentFlavor === 'codex' || agentFlavor === 'dsh' || agentFlavor === 'opencode')
+                                && supportsModelReasoningEffort
                                 && props.session.active
                                 && !controlledByUser
-                            && (agentFlavor !== 'opencode' || opencodeReasoningEffortState.options.length > 0)
-                            && (agentFlavor !== 'dsh' || Boolean(dshReasoningEffortOptions?.length))
+                                && (agentFlavor !== 'opencode' || opencodeReasoningEffortState.options.length > 0)
                                 ? handleModelReasoningEffortChange
                                 : undefined
                         }
@@ -2608,6 +2679,10 @@ function SessionChatInner(props: SessionChatProps) {
                                 ? (props.session.active && !controlledByUser && kimiEffortOptions.length > 0
                                     ? handleEffortChange
                                     : undefined)
+                                : agentFlavor === 'claude'
+                                ? (props.session.active && controlledByUser
+                                    ? undefined
+                                    : handleEffortChange)
                                 : handleEffortChange
                         }
                         serviceTier={effectiveCodexServiceTier}
@@ -2625,6 +2700,7 @@ function SessionChatInner(props: SessionChatProps) {
                         onTerminal={!isSessionGuest && props.session.active && terminalSupported ? handleViewTerminal : undefined}
                         terminalUnsupported={!isSessionGuest && props.session.active && !terminalSupported}
                         autocompleteSuggestions={props.autocompleteSuggestions}
+                        autocompleteSkillNames={props.autocompleteSkillNames}
                         voiceStatus={voice?.status}
                         voiceMicMuted={voice?.micMuted}
                         onVoiceToggle={voice && voiceBackendReady ? handleVoiceToggle : undefined}

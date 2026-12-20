@@ -3,7 +3,7 @@
 // components only depend on react and es-toolkit.
 import AntigravityColor from '@lobehub/icons/es/Antigravity/components/Color'
 import ClaudeColor from '@lobehub/icons/es/Claude/components/Color'
-import CodexColor from '@lobehub/icons/es/Codex/components/Color'
+import CodexMono from '@lobehub/icons/es/Codex/components/Mono'
 import CursorMono from '@lobehub/icons/es/Cursor/components/Mono'
 import DeepSeekColor from '@lobehub/icons/es/DeepSeek/components/Color'
 import GeminiColor from '@lobehub/icons/es/Gemini/components/Color'
@@ -13,14 +13,12 @@ import OpenCodeMono from '@lobehub/icons/es/OpenCode/components/Mono'
 import type { IconType } from '@lobehub/icons/es/types'
 import { CopilotIcon } from '@/components/icons/CopilotIcon'
 
-// Brand logos per agent flavor. Color variant where it stays visible on both
-// light and dark surfaces (claude/codex/gemini); Mono (currentColor) where the
-// package ships no Color variant — or where, like KimiColor, the main glyph is
-// hard-coded #fff and would vanish on the default light theme.
+// Use the tile-free glyph for Codex with a blue visible on light and dark surfaces.
+// Kimi uses Mono because its Color glyph is white.
 const FLAVOR_LOGOS: Record<string, IconType> = {
     agy: AntigravityColor,
     claude: ClaudeColor,
-    codex: CodexColor,
+    codex: CodexMono,
     cursor: CursorMono,
     dsh: DeepSeekColor,
     gemini: GeminiColor,
@@ -43,7 +41,15 @@ const UNKNOWN_FLAVOR_BADGE = {
     colors: 'bg-[var(--app-secondary-bg)] text-[var(--app-hint)]',
 }
 
-export function AgentFlavorIcon({ flavor, className }: { flavor?: string | null; className?: string }) {
+export function AgentFlavorIcon({
+    flavor,
+    className,
+    'data-testid': dataTestId,
+}: {
+    flavor?: string | null
+    className?: string
+    'data-testid'?: string
+}) {
     const normalized = (flavor ?? '').trim().toLowerCase()
     const sizeClass = className ?? 'h-4 w-4'
     // Keep brand SVGs bounded even while a stale PWA stylesheet is being
@@ -55,6 +61,7 @@ export function AgentFlavorIcon({ flavor, className }: { flavor?: string | null;
         return (
             <span
                 aria-hidden="true"
+                data-testid={dataTestId}
                 className={`inline-flex items-center justify-center leading-none text-[#24292f] dark:text-[#e6edf3] ${sizeClass}`}
                 style={sizeStyle}
             >
@@ -69,10 +76,11 @@ export function AgentFlavorIcon({ flavor, className }: { flavor?: string | null;
         return (
             <span
                 aria-hidden="true"
+                data-testid={dataTestId}
                 className={`inline-flex items-center justify-center leading-none ${sizeClass}`}
                 style={sizeStyle}
             >
-                <Logo size={`${sizeRem}rem`} />
+                <Logo size="100%" color={normalized === 'codex' ? '#6179F5' : undefined} />
             </span>
         )
     }
@@ -81,6 +89,7 @@ export function AgentFlavorIcon({ flavor, className }: { flavor?: string | null;
         return (
             <span
                 aria-hidden="true"
+                data-testid={dataTestId}
                 className={`inline-flex items-center justify-center leading-none text-[var(--app-fg)] ${sizeClass}`}
                 style={sizeStyle}
             >
@@ -93,6 +102,7 @@ export function AgentFlavorIcon({ flavor, className }: { flavor?: string | null;
     return (
         <span
             aria-hidden="true"
+            data-testid={dataTestId}
             className={`inline-flex items-center justify-center rounded-sm text-[8px] font-semibold leading-none ${badge.colors} ${sizeClass}`}
             style={sizeStyle}
         >
