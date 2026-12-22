@@ -46,7 +46,6 @@ struct ChatView: View {
     @State private var todosSheetOpen = false
     @State private var groupMembersSheetOpen = false
     @State private var contentSearchOpen = false
-    @Environment(\.openURL) private var openURL
 
     /// Resume/reopen handed back a superseding session id — the host swaps
     /// its navigation entry (HomeView replaces the path element).
@@ -202,7 +201,11 @@ struct ChatView: View {
                 onOpenTodos: { todosSheetOpen = true },
                 onOpenGroupMembers: { groupMembersSheetOpen = true },
                 onOpenDiff: { filesOpen = true },
-                onOpenPr: { url in openURL(url) },
+                // Avoid @Environment(\.openURL) on ChatView: on iOS 26,
+                // ChatCommandsModifier's focusedSceneValue update triggers
+                // HapiCommands and re-emits a non-Equatable OpenURLAction,
+                // causing an infinite ChatView body invalidation loop.
+                onOpenPr: { url in UIApplication.shared.open(url) },
                 onOpenContextDetails: { contextDetailsOpen = true },
                 onOpenScratchlist: { entry, editing in
                     scratchlistEntry = entry
