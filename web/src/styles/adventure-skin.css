@@ -103,7 +103,6 @@ html[data-skin="forest-adventure"] .session-list-item:not(.hapi-session-compact)
 }
 html[data-skin="forest-adventure"] .session-list-item:not(.hapi-session-compact) .hapi-session-summary__meta {
     flex-wrap: wrap;
-    padding-left: 42px;
     justify-content: flex-start;
 }
 html[data-skin="forest-adventure"] .hapi-skin-assistant {

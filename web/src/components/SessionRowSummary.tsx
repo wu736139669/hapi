@@ -313,7 +313,7 @@ export function SessionRowSummary(props: {
                     target={leadingIcon}
                 />
             ) : leadingIcon}
-            <div className={`flex min-w-0 flex-1 flex-col ${compact ? 'gap-0' : 'gap-0.5'}`}>
+            <div className={`hapi-session-summary__body flex min-w-0 flex-1 flex-col ${compact ? 'gap-0' : 'gap-0.5'}`}>
                 {/* Fade the disconnected title, keeping activity/unread indicators
                     and outliving job progress at full contrast. */}
                 <div className={`hapi-session-summary__main session-row-header grid items-center ${compact ? 'grid-cols-[minmax(0,1fr)] gap-1' : 'grid-cols-[minmax(9rem,1fr)_minmax(0,max-content)] gap-2'}`}>

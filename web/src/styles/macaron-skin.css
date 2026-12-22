@@ -108,11 +108,14 @@ html[data-skin^="macaron-"] .session-list-item[aria-current="page"] {
     box-shadow: inset 3px 0 var(--app-link);
 }
 
-html[data-skin^="macaron-"] .session-list-item:not(.hapi-session-compact) .hapi-session-summary {
+html[data-skin^="macaron-"] .session-list-item:not(.hapi-session-compact) .hapi-session-summary__body {
     display: grid;
     grid-template-columns: minmax(0, 1fr) fit-content(55%);
     grid-template-areas: "title title" "details meta";
     gap: 2px 8px;
+}
+html[data-skin^="macaron-"] .session-list-item:not(.hapi-session-compact) .hapi-session-summary__body > :not(.hapi-session-summary__main):not(.hapi-session-summary__details) {
+    grid-column: 1 / -1;
 }
 html[data-skin^="macaron-"] .session-list-item:not(.hapi-session-compact) .hapi-session-summary__main {
     display: contents;
@@ -129,7 +132,6 @@ html[data-skin^="macaron-"] .session-list-item:not(.hapi-session-compact) .hapi-
 }
 html[data-skin^="macaron-"] .session-list-item:not(.hapi-session-compact) .hapi-session-summary__details {
     grid-area: details;
-    padding-left: 1.5rem;
 }
 html[data-skin^="macaron-"] .session-list-item:not(.hapi-session-compact):focus-visible {
     outline: 2px solid var(--app-link);
