@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { ApiSessionClient } from '@/api/apiSession';
 import { buildHapiMcpBridge } from '@/codex/utils/buildHapiMcpBridge';
-import { AGY_SAFE_HAPI_MCP_TOOLS, getAgySystemPromptAppend } from './systemPrompt';
+import { AGY_HAPI_MCP_TOOLS, getAgySystemPromptAppend } from './systemPrompt';
 
 function makeRealSessionClient(sessionId = 'agy-session-1'): ApiSessionClient {
     return {
@@ -25,8 +25,8 @@ describe('getAgySystemPromptAppend & server-side AGY HAPI MCP bridge boundary', 
         }
     });
 
-    it('restricts system prompt instructions to exposed safe tools and preserves /sessions/<id> non-FS guard', () => {
-        const prompt = getAgySystemPromptAppend(AGY_SAFE_HAPI_MCP_TOOLS, {});
+    it('restricts system prompt instructions to exposed tools and preserves /sessions/<id> non-FS guard', () => {
+        const prompt = getAgySystemPromptAppend(AGY_HAPI_MCP_TOOLS, {});
         expect(prompt).toContain('"change_title"');
         expect(prompt).toContain('skill_lookup');
         expect(prompt).toContain('Session jobs (`hapi job run`)');
@@ -48,21 +48,26 @@ describe('getAgySystemPromptAppend & server-side AGY HAPI MCP bridge boundary', 
         expect(prompt).toContain('Session jobs (`hapi job run`)');
     });
 
-    it('exposes only AGY_SAFE_HAPI_MCP_TOOLS on the real HTTP/stdio HAPI MCP bridge', async () => {
+    it('exposes AGY_HAPI_MCP_TOOLS (including media display tools) on the real HTTP/stdio HAPI MCP bridge', async () => {
         const bridge = await buildHapiMcpBridge(makeRealSessionClient(), {
             workingDirectory: process.cwd(),
             skillLookup: { workingDirectory: process.cwd(), flavor: 'agy' },
-            enabledTools: AGY_SAFE_HAPI_MCP_TOOLS
+            enabledTools: AGY_HAPI_MCP_TOOLS
         });
         cleanups.push(bridge.server.stop);
 
         const toolsArgIdx = bridge.mcpServers.hapi.args.indexOf('--tools');
         expect(toolsArgIdx).toBeGreaterThanOrEqual(0);
-        expect(bridge.mcpServers.hapi.args[toolsArgIdx + 1]).toBe('change_title,session_job,skill_lookup');
-        expect(Object.keys(bridge.mcpServers.hapi.tools ?? {}).sort()).toEqual([
-            'change_title',
-            'session_job',
-            'skill_lookup'
-        ]);
+        expect(bridge.mcpServers.hapi.args[toolsArgIdx + 1]).toBe(
+            'change_title,display_image,display_video,display_media,session_job,skill_lookup'
+        );
+        expect(bridge.mcpServers.hapi.tools).toEqual({
+            change_title: { approval_mode: 'approve' },
+            display_image: { approval_mode: 'prompt' },
+            display_video: { approval_mode: 'prompt' },
+            display_media: { approval_mode: 'prompt' },
+            session_job: { approval_mode: 'approve' },
+            skill_lookup: { approval_mode: 'approve' }
+        });
     });
 });

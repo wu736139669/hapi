@@ -324,8 +324,9 @@ reconciles usage from that ledger without duplicating it.
   Remote-only — there is no local terminal input path or PTY/TUI wrapper. MCP
   servers are loaded natively from `~/.gemini/config/mcp_config.json` or
   workspace `.agents/mcp_config.json`, and over ACP HAPI attaches its own
-  narrowed MCP bridge exposing self-session tools (`change_title`, `session_job`,
-  `skill_lookup`). System prompt instructions (`_meta.antigravity.systemPrompt.append`),
+  MCP bridge exposing self-session tools (`change_title`, `display_image`,
+  `display_video`, `display_media`, `session_job`, `skill_lookup`). System
+  prompt instructions (`_meta.antigravity.systemPrompt.append`),
   inline image prompts (`promptCapabilities.image` with `@path` fallback), and
   Antigravity manifest/plugin skill discovery are applied automatically when supported.
   [Google Antigravity](https://antigravity.google)

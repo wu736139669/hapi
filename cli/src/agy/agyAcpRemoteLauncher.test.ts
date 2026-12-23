@@ -3608,7 +3608,7 @@ describe('AgyAcpRemoteLauncher HAPI MCP bridge, systemPrompt.append, safe auto-a
         expect(mcpBridgeHarness.calls[0]?.options).toMatchObject({
             workingDirectory: '/tmp/agy-project',
             skillLookup: { workingDirectory: '/tmp/agy-project', flavor: 'agy' },
-            enabledTools: ['change_title', 'session_job', 'skill_lookup']
+            enabledTools: ['change_title', 'display_image', 'display_video', 'display_media', 'session_job', 'skill_lookup']
         });
 
         const expectedMcpServers = [{
