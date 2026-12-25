@@ -42,7 +42,7 @@ import { TerminalManager } from '@/terminal/TerminalManager'
 import { applyVersionedAck } from './versionedUpdate'
 import { buildHubRequestHeaders, buildSocketIoExtraHeaderOptions } from './hubExtraHeaders'
 import { ConfirmedMessageQueue } from './confirmedMessageQueue'
-import { CodexHistoryStateSchema, truncateOversizedMessageContent, type CodexHistoryState, type CodexHistorySyncRequest } from '@hapi/protocol'
+import { CodexHistoryStateSchema, compactAgentState, truncateOversizedMessageContent, type CodexHistoryState, type CodexHistorySyncRequest } from '@hapi/protocol'
 import { extractRawUserTextContent, isExternalUserMessage } from '@/claude/utils/transcriptEntry'
 
 // Transcript entry classification moved to @/claude/utils/transcriptEntry;
@@ -1743,7 +1743,7 @@ if (isReconnect) {
         if (this.state !== 'active') {
             if (this.state === 'closed') return
             const current = this.agentState ?? ({} as AgentState)
-            this.agentState = handler(current)
+            this.agentState = compactAgentState(handler(current))
             if (this.state === 'materializing') {
                 this.agentStateChangedDuringAttempt = true
             }
@@ -1752,7 +1752,7 @@ if (isReconnect) {
         this.agentStateLock.inLock(async () => {
             await backoff(async () => {
                 const current = this.agentState ?? ({} as AgentState)
-                const updated = handler(current)
+                const updated = compactAgentState(handler(current))
 
                 const answer = await this.socket.emitWithAck('update-state', {
                     sid: this.sessionId,

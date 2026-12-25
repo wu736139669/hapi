@@ -1,4 +1,4 @@
-import { CodexHistorySyncRequestSchema, type ClientToServerEvents } from '@hapi/protocol'
+import { CodexHistorySyncRequestSchema, compactAgentState, type ClientToServerEvents } from '@hapi/protocol'
 import { z } from 'zod'
 import { randomUUID } from 'node:crypto'
 import type { CopilotAgentMode } from '@hapi/protocol'
@@ -460,9 +460,10 @@ export function registerSessionHandlers(socket: CliSocketWithData, deps: Session
             return
         }
 
+        const compactedAgentState = compactAgentState(agentState)
         const result = store.sessions.updateSessionAgentState(
             sid,
-            agentState,
+            compactedAgentState,
             expectedVersion,
             sessionAccess.value.namespace
         )
@@ -484,7 +485,7 @@ export function registerSessionHandlers(socket: CliSocketWithData, deps: Session
                     t: 'update-session' as const,
                     sid,
                     metadata: null,
-                    agentState: { version: result.version, value: agentState }
+                    agentState: { version: result.version, value: result.value }
                 }
             }
             socket.to(`session:${sid}`).emit('update', update)
@@ -492,7 +493,7 @@ export function registerSessionHandlers(socket: CliSocketWithData, deps: Session
                 type: 'session-updated',
                 sessionId: sid,
                 data: {
-                    agentState: { version: result.version, value: agentState as AgentState | null },
+                    agentState: { version: result.version, value: result.value as AgentState | null },
                     updatedAt: stored?.updatedAt ?? Date.now()
                 }
             })

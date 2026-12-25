@@ -277,7 +277,7 @@ export class SSEManager {
             // the receiving namespace so the cursor stays bound to it.
             const eventId = this.eventIdFor(seq, connection.namespace)
             if (connection.pending) {
-                if (connection.pending.length >= 4096 || connection.pendingBytes + eventBytes > 8 * 1024 * 1024) {
+                if (connection.pending.length >= 4096 || (connection.pendingBytes > 0 && connection.pendingBytes + eventBytes > 8 * 1024 * 1024)) {
                     this.unsubscribe(connection.id)
                     connection.close?.()
                     continue
@@ -287,7 +287,7 @@ export class SSEManager {
                 continue
             }
 
-            if (connection.inflight >= 4096 || connection.inflightBytes + eventBytes > 8 * 1024 * 1024) {
+            if (connection.inflight >= 4096 || (connection.inflightBytes > 0 && connection.inflightBytes + eventBytes > 8 * 1024 * 1024)) {
                 this.unsubscribe(connection.id)
                 connection.close?.()
                 continue

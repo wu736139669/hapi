@@ -453,4 +453,58 @@ describe('SSEManager agy catalog announcements', () => {
             JSON.stringify = stringifyCallsBefore
         }
     })
+
+    it('does not disconnect a healthy idle subscriber on a single oversized event, but still disconnects a backed-up slow consumer', () => {
+        const manager = new SSEManager(0, new VisibilityTracker())
+        const closed: string[] = []
+        const receivedIdle: SyncEvent[] = []
+        const slowDeferred = Promise.withResolvers<void>()
+
+        manager.subscribe({
+            id: 'idle-client',
+            namespace: 'alpha',
+            all: true,
+            send: (event) => { receivedIdle.push(event) },
+            sendHeartbeat: () => {},
+            close: () => { closed.push('idle-client') }
+        })
+        manager.subscribe({
+            id: 'slow-client',
+            namespace: 'alpha',
+            all: true,
+            send: () => slowDeferred.promise,
+            sendHeartbeat: () => {},
+            close: () => { closed.push('slow-client') }
+        })
+
+        // First event > 4MB (eventBytes > 8MB): neither client has existing
+        // inflight backlog, so both receive it without being disconnected.
+        const largePayload = 'x'.repeat(4_500_000)
+        manager.broadcast({
+            type: 'session-updated',
+            sessionId: 's-big',
+            namespace: 'alpha',
+            data: { summary: largePayload } as never
+        })
+
+        expect(receivedIdle).toHaveLength(1)
+        expect(closed).toEqual([])
+        expect(manager.hasSubscription('idle-client')).toBe(true)
+        expect(manager.hasSubscription('slow-client')).toBe(true)
+
+        // Second event while slow-client still has the first write in flight:
+        // slow-client exceeds 8MB backlog and is disconnected; idle-client stays connected.
+        manager.broadcast({
+            type: 'session-updated',
+            sessionId: 's-next',
+            namespace: 'alpha',
+            data: { summary: 'small' } as never
+        })
+
+        expect(receivedIdle).toHaveLength(2)
+        expect(closed).toEqual(['slow-client'])
+        expect(manager.hasSubscription('idle-client')).toBe(true)
+        expect(manager.hasSubscription('slow-client')).toBe(false)
+        slowDeferred.resolve()
+    })
 })
