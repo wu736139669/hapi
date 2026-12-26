@@ -15,16 +15,21 @@ export const AGY_SAFE_HAPI_MCP_TOOLS: readonly HapiMcpToolName[] = [
 ] as const;
 
 /**
- * Self-session HAPI MCP tools exposed on Antigravity ACP sessions.
- * Includes local media display tools (`display_image`, `display_video`,
- * `display_media`) while excluding cross-session peer tools (`list_peers`,
- * `ping_peer`, `inspect_peer`, `spawn_peer`) and external-ref mutations (`link_pr`).
+ * HAPI MCP tools exposed on Antigravity ACP sessions (both fresh and resumed).
+ * Restores full peer coordination (`list_peers`, `ping_peer`, `inspect_peer`,
+ * `spawn_peer`), `link_pr`, and media display tools alongside self-session tools;
+ * `request-review` auto-approval still stays restricted to `AGY_SAFE_HAPI_MCP_TOOLS`.
  */
 export const AGY_HAPI_MCP_TOOLS: readonly HapiMcpToolName[] = [
     'change_title',
+    'link_pr',
     'display_image',
     'display_video',
     'display_media',
+    'list_peers',
+    'ping_peer',
+    'inspect_peer',
+    'spawn_peer',
     'session_job',
     'skill_lookup'
 ] as const;

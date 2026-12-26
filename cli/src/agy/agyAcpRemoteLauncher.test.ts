@@ -3608,7 +3608,19 @@ describe('AgyAcpRemoteLauncher HAPI MCP bridge, systemPrompt.append, safe auto-a
         expect(mcpBridgeHarness.calls[0]?.options).toMatchObject({
             workingDirectory: '/tmp/agy-project',
             skillLookup: { workingDirectory: '/tmp/agy-project', flavor: 'agy' },
-            enabledTools: ['change_title', 'display_image', 'display_video', 'display_media', 'session_job', 'skill_lookup']
+            enabledTools: [
+                'change_title',
+                'link_pr',
+                'display_image',
+                'display_video',
+                'display_media',
+                'list_peers',
+                'ping_peer',
+                'inspect_peer',
+                'spawn_peer',
+                'session_job',
+                'skill_lookup'
+            ]
         });
 
         const expectedMcpServers = [{
@@ -3622,10 +3634,7 @@ describe('AgyAcpRemoteLauncher HAPI MCP bridge, systemPrompt.append, safe auto-a
         expect(firstMeta?.antigravity?.systemPrompt?.append).toContain('change_title');
         expect(firstMeta?.antigravity?.systemPrompt?.append).toContain('skill_lookup');
         expect(firstMeta?.antigravity?.systemPrompt?.append).toContain('Session jobs (`hapi job run`)');
-        expect(firstMeta?.antigravity?.systemPrompt?.append).not.toContain('"spawn_peer"');
-        expect(firstMeta?.antigravity?.systemPrompt?.append).not.toContain('"ping_peer"');
-        expect(firstMeta?.antigravity?.systemPrompt?.append).not.toContain('"inspect_peer"');
-        expect(firstMeta?.antigravity?.systemPrompt?.append).not.toContain('"list_peers"');
+        expect(firstMeta?.antigravity?.systemPrompt?.append).toContain('read it with inspect_peer');
 
         // Calling onChangeTitle locks manual title so native ACP updates cannot overwrite it.
         const bridgeOpts = mcpBridgeHarness.calls[0]?.options as { onChangeTitle?: (title: string) => void };
